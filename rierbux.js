@@ -2241,10 +2241,16 @@ class RierBuxBot {
   }
 
   async sendChatMessage({ content = "", attachments = [], replyToMessageId, stickerId, clientNonce } = {}) {
+    // rierbux.com memvalidasi clientNonce sebagai UUID (8-4-4-4-12). Nonce dari klien luar
+    // (dashboard GerbangAPI pernah mengirim "hub-<waktu>-<acak>") ditolak "Validasi gagal:
+    // clientNonce: Invalid UUID" — 2 Des 2026, semua kiriman gagal. Nonce yang bukan UUID
+    // diganti di sini, bukan diteruskan, supaya pesan tetap terkirim apa pun klien pengirimnya.
+    const nonce = String(clientNonce || "").trim();
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const payload = {
       content: String(content || ""),
       attachments: Array.isArray(attachments) ? attachments : [],
-      clientNonce: clientNonce || (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
+      clientNonce: uuidRe.test(nonce) ? nonce.toLowerCase() : crypto.randomUUID(),
     };
     if (replyToMessageId) payload.replyToMessageId = Number(replyToMessageId);
     if (stickerId) payload.stickerId = Number(stickerId);
