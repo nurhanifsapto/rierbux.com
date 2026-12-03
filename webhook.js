@@ -35,7 +35,7 @@ function postJsonFollow(urlStr, payload, hops = 0) {
         });
       }
     );
-    req.on("timeout", () => req.destroy(new Error("Webhook request timeout (25s)")));
+    req.on("timeout", () => req.destroy(new Error("Webhook request timeout (45s)")));
     req.on("error", reject);
     if (body) req.write(body);
     req.end();
@@ -269,6 +269,10 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
     catalogRows: 0,
     lastCatalogSyncAt: 0,
     lastDeliveryPollAt: 0,
+    lastMetaRefreshAt: 0,
+    lastSentSaldo: null,
+    lastSentStockStr: null,
+    lastMetaPushAt: 0,
   };
 
   // Start Web Dashboard + Direct Webhook HTTP server
@@ -311,20 +315,24 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
   console.log("⏳ Menunggu antrean PENDING dari Google Sheet...\n");
 
   while (workerState.running) {
+    let pollHadError = false;
     try {
-      // Refresh saldo & stok berkala
-      try {
-        const [bal, st] = await Promise.all([
-          bot.getBalance().catch(() => null),
-          bot.getStock().catch(() => null),
-        ]);
-        if (bal && bal.riercoins !== null && bal.riercoins !== undefined) {
-          workerState.lastSaldo = String(bal.riercoins);
-        }
-        if (st?.manual) {
-          workerState.lastStockStr = `manual=${st.manual.stock}`;
-        }
-      } catch {}
+      // Refresh saldo & stok berkala tiap 30 detik (bukan tiap 5 detik!)
+      if (Date.now() - workerState.lastMetaRefreshAt >= 30_000) {
+        workerState.lastMetaRefreshAt = Date.now();
+        try {
+          const [bal, st] = await Promise.all([
+            bot.getBalance().catch(() => null),
+            bot.getStock().catch(() => null),
+          ]);
+          if (bal && bal.riercoins !== null && bal.riercoins !== undefined) {
+            workerState.lastSaldo = String(bal.riercoins);
+          }
+          if (st?.manual) {
+            workerState.lastStockStr = `manual=${st.manual.stock}`;
+          }
+        } catch {}
+      }
 
       // Auto-sync katalog tiap 30 menit
       if (Date.now() - workerState.lastCatalogSyncAt > 30 * 60_000) {
@@ -338,10 +346,23 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
       }
 
       workerState.lastPollAt = fmtWIB();
-      const pendingRes = await callSheetBridge("pending", {
-        ...(workerState.lastSaldo ? { saldo: workerState.lastSaldo } : {}),
-        ...(workerState.lastStockStr ? { stock_summary: workerState.lastStockStr } : {}),
-      });
+      // Kirim saldo/stock ke Sheet HANYA saat berubah (atau maks tiap 5 menit) agar 99% poll read-only tanpa ScriptLock!
+      const metaChanged =
+        (workerState.lastSaldo && workerState.lastSaldo !== workerState.lastSentSaldo) ||
+        (workerState.lastStockStr && workerState.lastStockStr !== workerState.lastSentStockStr) ||
+        (Date.now() - workerState.lastMetaPushAt >= 5 * 60_000);
+      const pendingPayload = metaChanged
+        ? {
+            ...(workerState.lastSaldo ? { saldo: workerState.lastSaldo } : {}),
+            ...(workerState.lastStockStr ? { stock_summary: workerState.lastStockStr } : {}),
+          }
+        : {};
+      const pendingRes = await callSheetBridge("pending", pendingPayload);
+      if (metaChanged) {
+        workerState.lastSentSaldo = workerState.lastSaldo;
+        workerState.lastSentStockStr = workerState.lastStockStr;
+        workerState.lastMetaPushAt = Date.now();
+      }
       const orders = Array.isArray(pendingRes.data) ? pendingRes.data : [];
 
       for (const order of orders) {
@@ -497,10 +518,11 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
         }
       }
     } catch (err) {
+      pollHadError = true;
       console.error(`⚠️  [POLL ERROR] ${err.message}`);
     }
 
-    if (workerState.running) await new Promise((r) => setTimeout(r, pollMs));
+    if (workerState.running) await new Promise((r) => setTimeout(r, pollHadError ? pollMs + 5000 : pollMs));
   }
 }
 
