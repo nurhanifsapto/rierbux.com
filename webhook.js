@@ -5,6 +5,19 @@
 
 const https = require("https");
 const http = require("http");
+const fs = require("fs");
+const path = require("path");
+
+/**
+ * Batas tunggu satu panggilan ke Apps Script.
+ *
+ * Dulu 45 detik mati, dan itu berbahaya: Apps Script boleh jalan sampai 6 menit, jadi panggilan
+ * yang "timeout" di sini SERING tetap selesai di sisi Google. Untuk action yang menulis (claim /
+ * result) artinya efeknya mendarat tapi kita tidak tahu — persis yang menghilangkan order 10 Des
+ * 2026. Memperpanjang batasnya membuat panggilan lambat selesai wajar alih-alih ditinggalkan,
+ * dan mengurangi tumpukan eksekusi yang justru bikin bridge-nya makin lambat.
+ */
+const SHEET_TIMEOUT_MS = Math.max(15000, parseInt(process.env.SHEET_TIMEOUT_MS || "120000", 10) || 120000);
 
 function postJsonFollow(urlStr, payload, hops = 0) {
   return new Promise((resolve, reject) => {
@@ -19,7 +32,7 @@ function postJsonFollow(urlStr, payload, hops = 0) {
         path: u.pathname + u.search,
         method: hops === 0 ? "POST" : "GET",
         family: 4,
-        timeout: 45000,
+        timeout: SHEET_TIMEOUT_MS,
         headers: body
           ? { "content-type": "application/json", "content-length": Buffer.byteLength(body) }
           : {},
@@ -35,8 +48,17 @@ function postJsonFollow(urlStr, payload, hops = 0) {
         });
       }
     );
-    req.on("timeout", () => req.destroy(new Error("Webhook request timeout (45s)")));
-    req.on("error", reject);
+    req.on("timeout", () => {
+      const err = new Error(`Webhook request timeout (${Math.round(SHEET_TIMEOUT_MS / 1000)}s)`);
+      // Penanda penting: kita TIDAK tahu apakah Apps Script sudah mengerjakan permintaannya.
+      // Pemanggil yang menulis (claim/result) wajib memperlakukan ini beda dari "jelas gagal".
+      err.jawabanTidakSampai = true;
+      req.destroy(err);
+    });
+    req.on("error", (err) => {
+      if (!err.jawabanTidakSampai) err.jawabanTidakSampai = true;
+      reject(err);
+    });
     if (body) req.write(body);
     req.end();
   });
@@ -54,6 +76,7 @@ async function callSheetBridge(action, extra = {}) {
     parsed = JSON.parse(r.text);
   } catch {}
   if (!parsed || parsed.ok === false) {
+    // Jawaban SAMPAI dan isinya penolakan — ini kepastian, bukan keraguan.
     throw new Error(`Sheet bridge '${action}' gagal (HTTP ${r.status}): ${parsed?.error || r.text.slice(0, 200)}`);
   }
   return parsed;
@@ -217,6 +240,80 @@ function classifyDeliveryStatus(st) {
   return { status: "PROCESSING", final: false, reason: "" };
 }
 
+// ── Antrean hasil tahan-banting ────────────────────────────────────────────────────────────────
+//
+// Hasil pembelian adalah satu-satunya bukti bahwa uang sudah keluar di rierbux.com. Kalau tulisan
+// ke Google Sheet gagal dan hasilnya cuma di-console.error (begitu kodenya sampai 10 Des 2026),
+// barisnya mandek PROCESSING selamanya: saldo RierCoins terpotong, GerbangAPI tidak pernah tahu,
+// dan tidak ada satu pun mekanisme yang membacanya ulang. Jadi hasil yang gagal dikirim disimpan
+// ke disk (RIERBUX_DATA_DIR = volume Docker, selamat dari restart) dan dicoba ulang tiap poll.
+
+function berkasHasilTertunda() {
+  const dir = (process.env.RIERBUX_DATA_DIR || ".").trim() || ".";
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {}
+  return path.join(dir, "hasil-tertunda.json");
+}
+
+function bacaHasilTertunda() {
+  try {
+    const j = JSON.parse(fs.readFileSync(berkasHasilTertunda(), "utf8"));
+    return Array.isArray(j) ? j : [];
+  } catch {
+    return [];
+  }
+}
+
+function simpanHasilTertunda(arr) {
+  try {
+    fs.writeFileSync(berkasHasilTertunda(), JSON.stringify(arr, null, 2));
+  } catch (err) {
+    console.error(`⚠️  [ANTREAN HASIL] Tidak bisa menulis ${berkasHasilTertunda()}: ${err.message}`);
+  }
+}
+
+/** Satu ref cukup satu entri: percobaan terbaru menggantikan yang lama. */
+function antrekanHasil(payload) {
+  const arr = bacaHasilTertunda().filter((x) => x && x.ref !== payload.ref);
+  arr.push({ ...payload, _antre_sejak: new Date().toISOString() });
+  simpanHasilTertunda(arr);
+}
+
+async function kirimHasilKeSheet(payload, { percobaan = 3 } = {}) {
+  let errTerakhir = null;
+  for (let i = 1; i <= percobaan; i++) {
+    try {
+      return await callSheetBridge("result", payload);
+    } catch (err) {
+      errTerakhir = err;
+      if (i < percobaan) await new Promise((r) => setTimeout(r, 2000 * i));
+    }
+  }
+  throw errTerakhir;
+}
+
+/** Dipanggil tiap poll: hasil yang pernah gagal dikirim, dicoba lagi sampai benar-benar tercatat. */
+async function kurasHasilTertunda() {
+  const arr = bacaHasilTertunda();
+  if (!arr.length) return 0;
+  const sisa = [];
+  let terkirim = 0;
+  for (const item of arr) {
+    if (!item || !item.ref) continue;
+    const { _antre_sejak, ...payload } = item;
+    try {
+      await kirimHasilKeSheet(payload, { percobaan: 1 });
+      terkirim += 1;
+      console.log(`♻️  [HASIL TERTUNDA] ref=${payload.ref} akhirnya tercatat di Google Sheet (tertunda sejak ${_antre_sejak})`);
+    } catch {
+      sisa.push(item);
+    }
+  }
+  simpanHasilTertunda(sisa);
+  return terkirim;
+}
+
 /** Kirim hasil transaksi ke tab "Orders" Google Sheet v3 + optional outbound callback */
 async function reportResultToSheet({ ref, status, order, endingBalance, error }) {
   const payload = {
@@ -236,9 +333,10 @@ async function reportResultToSheet({ ref, status, order, endingBalance, error })
   let sheetRes = null;
   if (process.env.GSHEET_WEBHOOK_URL && process.env.GSHEET_SECRET) {
     try {
-      sheetRes = await callSheetBridge("result", payload);
+      sheetRes = await kirimHasilKeSheet(payload);
     } catch (err) {
-      console.error(`⚠️  [GSHEET RESULT] Gagal kirim result ref=${ref}: ${err.message}`);
+      antrekanHasil(payload);
+      console.error(`⚠️  [GSHEET RESULT] Gagal kirim result ref=${ref}: ${err.message} → diantrekan ke disk, dicoba ulang tiap poll`);
     }
   }
   await sendOutboundWebhook({
@@ -251,7 +349,11 @@ async function reportResultToSheet({ ref, status, order, endingBalance, error })
 /** Jalankan 24/7 Queue Worker + Web Dashboard Console (persis kayak `node idv.js worker`!) */
 async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
   const pollMs = Math.max(2000, parseInt(process.env.POLL_INTERVAL_MS || "5000", 10) || 5000);
-  const deliveryPollMs = Math.max(5000, parseInt(process.env.DELIVERY_POLL_MS || "15000", 10) || 15000);
+  // Sejak 3 Des 2026 bridge Apps Script sering antre sampai >75 detik. Makin sering dipanggil makin
+  // parah: panggilan yang ditinggalkan klien TETAP jalan di sisi Google, jadi poll rapat justru
+  // menumpuk eksekusi. 15 detik terlalu rapat untuk cek delivery; 60 detik sudah jauh dari cukup.
+  const deliveryPollMs = Math.max(5000, parseInt(process.env.DELIVERY_POLL_MS || "60000", 10) || 60000);
+  const catalogSyncMs = Math.max(5 * 60_000, parseInt(process.env.CATALOG_SYNC_MS || "21600000", 10) || 21600000);
   const port = parseInt(process.env.HEALTH_PORT || process.env.PORT || "3030", 10) || 3030;
   const host = process.env.DASHBOARD_HOST || "0.0.0.0";
   const secret = (process.env.DASHBOARD_SECRET || process.env.GSHEET_SECRET || "").trim();
@@ -273,6 +375,13 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
     lastSentSaldo: null,
     lastSentStockStr: null,
     lastMetaPushAt: 0,
+    // ref -> { order, sejak }: klaim yang jawabannya tidak pernah sampai. Hanya di memori, dan itu
+    // disengaja — isinya cuma order yang PASTI belum dibeli (buyProduct belum pernah jalan), jadi
+    // aman dikerjakan ulang. Kalau worker restart sebelum sempat dipulihkan, jaring pengamannya ada
+    // di GerbangAPI: alarm "Bot RierBux mengambil order lalu hilang" (SapuRierbuxBotLambat).
+    klaimRagu: new Map(),
+    hasilTertunda: 0,
+    yatimDilaporkan: new Set(),
   };
 
   // Start Web Dashboard + Direct Webhook HTTP server
@@ -334,8 +443,9 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
         } catch {}
       }
 
-      // Auto-sync katalog tiap 30 menit
-      if (Date.now() - workerState.lastCatalogSyncAt > 30 * 60_000) {
+      // Auto-sync katalog. Dulu tiap 30 menit, dan itu mahal: 2000+ baris ditulis ke tab Katalog
+      // sambil memegang ScriptLock. Harga katalog RierBux tidak berubah sesering itu.
+      if (Date.now() - workerState.lastCatalogSyncAt > catalogSyncMs) {
         try {
           const cat = await syncCatalog(bot, { fetchAllDetails: true });
           if (cat.total_items > 0) {
@@ -346,6 +456,11 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
       }
 
       workerState.lastPollAt = fmtWIB();
+      // Hasil yang pernah gagal ditulis ke Sheet dikirim ulang dulu — ini bukti uang sudah keluar.
+      try {
+        await kurasHasilTertunda();
+      } catch {}
+      workerState.hasilTertunda = bacaHasilTertunda().length;
       // Kirim saldo/stock ke Sheet HANYA saat berubah (atau maks tiap 5 menit) agar 99% poll read-only tanpa ScriptLock!
       const metaChanged =
         (workerState.lastSaldo && workerState.lastSaldo !== workerState.lastSentSaldo) ||
@@ -365,14 +480,46 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
       }
       const orders = Array.isArray(pendingRes.data) ? pendingRes.data : [];
 
+      // Klaim yang jawabannya tidak pernah sampai WAJIB diperiksa ulang, bukan dilupakan. Apps Script
+      // bisa saja sudah menulis PROCESSING walaupun jawabannya tidak kembali ke sini. Kalau ref-nya
+      // sudah hilang dari antrean PENDING, berarti tulisan itu mendarat dan order ini milik kita.
+      //
+      // Tanpa pemulihan ini ordernya menggantung selamanya: statusnya tidak lagi PENDING (bot tidak
+      // akan mengambilnya lagi) dan Order ID RB-... belum ada (poll delivery juga tidak melihatnya).
+      // Itu yang menghilangkan order yas123ags2 / [Game Passes] Double Throw pada 10 Des 2026 —
+      // tanpa satu pun alarm, dan tanpa uang keluar sepeser pun.
+      const refMasihPending = new Set(orders.map((o) => o && o.ref).filter(Boolean));
+      for (const [ref, ragu] of [...workerState.klaimRagu]) {
+        workerState.klaimRagu.delete(ref);
+        if (refMasihPending.has(ref)) {
+          // Masih PENDING = klaimnya tidak mendarat. Biarkan alur normal mengklaimnya lagi.
+          continue;
+        }
+        console.log(`♻️  [KLAIM PULIH] ref=${ref} → klaimnya ternyata mendarat di Sheet; order dikerjakan sekarang`);
+        orders.push({ ...ragu.order, __klaimMilikKita: true });
+      }
+
       for (const order of orders) {
         if (!workerState.running) break;
         if (!order.ref) continue;
 
-        const claimRes = await callSheetBridge("claim", { ref: order.ref });
-        if (!claimRes.claimed) {
-          console.log(`⏭️  Skip ref=${order.ref} (sudah diklaim, status=${claimRes.status})`);
-          continue;
+        if (!order.__klaimMilikKita) {
+          let claimRes;
+          try {
+            claimRes = await callSheetBridge("claim", { ref: order.ref });
+          } catch (err) {
+            if (err.jawabanTidakSampai) {
+              workerState.klaimRagu.set(order.ref, { order, sejak: Date.now() });
+              console.error(`⚠️  [KLAIM RAGU] ref=${order.ref} → jawaban tidak sampai (${err.message}); diperiksa ulang poll berikutnya`);
+            } else {
+              console.error(`⚠️  [KLAIM GAGAL] ref=${order.ref} → ${err.message}`);
+            }
+            continue;
+          }
+          if (!claimRes.claimed) {
+            console.log(`⏭️  Skip ref=${order.ref} (sudah diklaim, status=${claimRes.status})`);
+            continue;
+          }
         }
 
         workerState.busy = true;
@@ -453,7 +600,18 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
 
           for (const row of procRows) {
             if (!workerState.running) break;
-            if (!row.ref || !row.t_id) continue;
+            if (!row.ref) continue;
+            if (!row.t_id) {
+              // Baris PROCESSING tanpa Order ID RB-... = yatim: sempat diklaim, hasilnya tidak pernah
+              // ditulis. SENGAJA tidak dibeli ulang otomatis — pembeliannya bisa saja sudah terjadi
+              // dan yang gagal cuma tulisan hasilnya, jadi beli ulang = belanja dua kali. Keputusan
+              // itu milik manusia; GerbangAPI yang membunyikan alarmnya (rierbux_bot_mandek).
+              if (!workerState.yatimDilaporkan.has(row.ref)) {
+                workerState.yatimDilaporkan.add(row.ref);
+                console.error(`🛑 [YATIM] ref=${row.ref} PROCESSING tanpa Order ID RB-... — periksa riwayat pembelian RierBux dulu sebelum Order Ulang`);
+              }
+              continue;
+            }
             try {
               const st = await bot.getOrderStatus(row.t_id);
               const classified = classifyDeliveryStatus(st);
@@ -528,6 +686,10 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
 
 module.exports = {
   callSheetBridge,
+  kirimHasilKeSheet,
+  kurasHasilTertunda,
+  antrekanHasil,
+  bacaHasilTertunda,
   sendOutboundWebhook,
   parseOrderSpec,
   classifyDeliveryStatus,

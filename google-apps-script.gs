@@ -356,7 +356,15 @@ function doPost(e) {
       }
 
       case "processing": {
-        const out = bacaSemuaBaris_(sheet, k).filter((b) => b.ref && b.status === "PROCESSING" && b.t_id);
+        // Dulu baris tanpa t_id ikut disaring keluar di sini. Itu justru membuang satu-satunya
+        // baris yang perlu ketahuan: PROCESSING tanpa Order ID RB-... berarti bot sempat mengklaim
+        // lalu hilang, dan baris itu tidak akan pernah muncul lagi di "pending" maupun "results".
+        // Akibatnya order menggantung tanpa terlihat siapa pun (10 Des 2026). Sekarang semua baris
+        // PROCESSING dikembalikan; yang memutuskan apa artinya adalah pemanggilnya:
+        //   - ada t_id  -> bot mengecek status delivery di rierbux.com
+        //   - tanpa t_id -> yatim; GerbangAPI mengalarmkannya, TIDAK dibeli ulang otomatis
+        //                   (pembeliannya bisa saja sudah terjadi dan cuma hasilnya yang gagal ditulis)
+        const out = bacaSemuaBaris_(sheet, k).filter((b) => b.ref && b.status === "PROCESSING");
         return jawab_({ ok: true, data: out });
       }
 
