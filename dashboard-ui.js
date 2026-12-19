@@ -1321,12 +1321,22 @@ function buildDashboardHtml({ requireSecret = false } = {}) {
         <button class="seg-btn" id="kcat-robux" onclick="setCatalogCat('robux')">Top Up Robux</button>
         <button class="seg-btn" id="kcat-ps" onclick="setCatalogCat('ps')">Private Server</button>
         <button class="seg-btn" id="kcat-limited" onclick="setCatalogCat('limited')">Item Limiteds</button>
+        <button class="seg-btn" id="kcat-gameservers" onclick="setCatalogCat('gameservers')">Link Server Game</button>
       </div>
-      <div class="table-wrap" style="max-height:520px;">
+      <div id="catTableWrap" class="table-wrap" style="max-height:520px;">
         <table>
           <thead><tr><th>#</th><th>Produk</th><th>Kategori</th><th>Slug / ID</th><th>Harga</th><th>Terjual / Stok</th><th>Aksi</th></tr></thead>
           <tbody id="catTbody"></tbody>
         </table>
+      </div>
+      <div id="gameServersWrap" class="hidden">
+        <div id="gameServersNotice" class="notice-banner hidden" style="margin-bottom:12px;"></div>
+        <div class="table-wrap" style="max-height:520px;">
+          <table>
+            <thead><tr><th>#</th><th>Game</th><th>Pengiriman</th><th>Link Game</th><th>Link / Kode Private Server</th></tr></thead>
+            <tbody id="gameServersTbody"><tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">Memuat daftar server game (/game-servers)...</td></tr></tbody>
+          </table>
+        </div>
       </div>
     </div>
   </section>
@@ -1911,9 +1921,16 @@ async function loadStatus(fresh = false) {
     document.getElementById("loginNotice").classList.toggle("hidden", d.loggedIn);
     const snBar = document.getElementById("storeNoticeBanner");
     if (snBar) {
-      if (d.storeNotice && d.storeNotice.message) {
-        document.getElementById("storeNoticeText").textContent = "📢 " + d.storeNotice.message;
-        document.getElementById("storeNoticeKind").textContent = d.storeNotice.kind || "Pengumuman";
+      const notice = d.storeNotice;
+      const closed = d.storeStatus && d.storeStatus.storeOpen === false;
+      if (notice && notice.message) {
+        const msgHtml = notice.link
+          ? '📢 ' + esc(notice.message) + ' — <a class="ext" target="_blank" href="' + esc(notice.link) + '">Lihat ↗</a>'
+          : '📢 ' + esc(notice.message);
+        document.getElementById("storeNoticeText").innerHTML = msgHtml;
+        document.getElementById("storeNoticeKind").textContent = closed ? "Toko Tutup" : (notice.kind || "Pengumuman");
+        snBar.style.background = closed ? "var(--badge-neg-bg)" : "var(--badge-pos-bg)";
+        snBar.style.color = closed ? "var(--badge-neg-fg)" : "var(--badge-pos-fg)";
         snBar.classList.remove("hidden");
       } else {
         snBar.classList.add("hidden");
@@ -1945,10 +1962,13 @@ async function loadStatus(fresh = false) {
       const byId = {};
       if (d.stock.manual) byId[d.stock.manual.handlerId] = d.stock.manual;
       (d.stock.handlerStocks || []).forEach(h => byId[h.handlerId] = h);
+      const getQty = (h) => (h ? (h.total !== undefined ? h.total : h.stock) : null);
       const setSk = (id, h) => {
         if (!h) return;
-        document.getElementById("sk-" + id).textContent = h.stock === null ? h.status.toUpperCase() : fmtNum(h.stock);
-        document.getElementById("sk-" + id + "-s").textContent = h.status.toUpperCase();
+        const qty = getQty(h);
+        document.getElementById("sk-" + id).textContent = qty === null || qty === undefined ? h.status.toUpperCase() : fmtNum(qty);
+        const maxInfo = (h.maxOrder !== null && h.maxOrder !== undefined && h.maxOrder !== qty) ? (" · Maks " + fmtNum(h.maxOrder)) : "";
+        document.getElementById("sk-" + id + "-s").textContent = h.status.toUpperCase() + maxInfo;
       };
       setSk("manual", byId["robux-manual"]);
       setSk("5d", byId["robux-5d"]);
@@ -1958,11 +1978,13 @@ async function loadStatus(fresh = false) {
 
       const man = byId["robux-manual"];
       const ps = byId["private-server"];
-      document.getElementById("kpiStockManual").textContent = man ? fmtNum(man.stock) : "-";
+      const manQty = getQty(man);
+      const psQty = getQty(ps);
+      document.getElementById("kpiStockManual").textContent = man ? (manQty === null ? man.status.toUpperCase() : fmtNum(manQty)) : "-";
       document.getElementById("kpiStockPill").textContent = man ? man.status.toUpperCase() : "-";
-      document.getElementById("kpiStockPsSub").textContent = "Private Server: " + (ps ? fmtNum(ps.stock) : "-");
-      document.getElementById("miniStockManual").textContent = "Manual: " + (man ? fmtNum(man.stock) : "-");
-      document.getElementById("miniStockPs").textContent = "PS: " + (ps ? fmtNum(ps.stock) : "-");
+      document.getElementById("kpiStockPsSub").textContent = "Private Server: " + (ps ? (psQty === null ? ps.status.toUpperCase() : fmtNum(psQty)) : "-");
+      document.getElementById("miniStockManual").textContent = "Manual: " + (man ? (manQty === null ? man.status.toUpperCase() : fmtNum(manQty)) : "-");
+      document.getElementById("miniStockPs").textContent = "PS: " + (ps ? (psQty === null ? ps.status.toUpperCase() : fmtNum(psQty)) : "-");
     }
 
     const logBox = document.getElementById("logBox");
@@ -1996,17 +2018,46 @@ function renderGameCards() {
 }
 
 let activeCatalogCat = "all";
+let allGameServers = [];
+let gameServersLoaded = false;
+let gameServersRequiresMember = false;
+
+function copyText(text, label) {
+  if (!text) return;
+  navigator.clipboard.writeText(text).then(
+    () => toast("ok", (label || "Teks") + " disalin!"),
+    () => toast("warn", "Gagal salin ke clipboard.")
+  );
+}
 
 function setCatalogCat(cat) {
   activeCatalogCat = cat;
-  for (const c of ["all", "game", "robux", "ps", "limited"]) {
+  for (const c of ["all", "game", "robux", "ps", "limited", "gameservers"]) {
     const el = document.getElementById("kcat-" + c);
     if (el) el.classList.toggle("active", c === cat);
   }
+  const isGs = cat === "gameservers";
+  document.getElementById("catTableWrap")?.classList.toggle("hidden", isGs);
+  document.getElementById("gameServersWrap")?.classList.toggle("hidden", !isGs);
   loadFullCatalogTab();
 }
 
 async function loadFullCatalogTab() {
+  if (activeCatalogCat === "gameservers") {
+    if (!gameServersLoaded) {
+      try {
+        const d = await api("/api/game-servers");
+        allGameServers = d.servers || [];
+        gameServersRequiresMember = Boolean(d.requiresMembership);
+        gameServersLoaded = true;
+      } catch (err) {
+        document.getElementById("gameServersTbody").innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;color:var(--err);">' + esc(err.message) + '</td></tr>';
+        return;
+      }
+    }
+    renderGameServersTable();
+    return;
+  }
   const jobs = [];
   if (!allPsGames.length) {
     jobs.push(api("/api/private-servers").then(d => { allPsGames = d.games || []; }).catch(() => {}));
@@ -2021,7 +2072,56 @@ async function loadFullCatalogTab() {
   renderCatalogTable();
 }
 
+function renderGameServersTable() {
+  const q = (document.getElementById("catFilter")?.value || "").toLowerCase().trim();
+  const list = q
+    ? allGameServers.filter(s => s.name.toLowerCase().includes(q) || s.slug.toLowerCase().includes(q) || String(s.gamePrivateServerCode || "").toLowerCase().includes(q))
+    : allGameServers;
+  const countEl = document.getElementById("catCountTag");
+  if (countEl) countEl.textContent = fmtNum(list.length) + " server";
+  const noticeEl = document.getElementById("gameServersNotice");
+  if (noticeEl) {
+    if (gameServersRequiresMember) {
+      noticeEl.innerHTML = '<span>Halaman <code>rierbux.com/game-servers</code> khusus untuk akun dengan Membership aktif. Upgrade di RierBux agar daftar link private server semua produk terbuka.</span><a class="btn-pill sm obsidian" target="_blank" href="https://rierbux.com/membership">Lihat Membership ↗</a>';
+      noticeEl.classList.remove("hidden");
+    } else {
+      noticeEl.classList.add("hidden");
+    }
+  }
+  const tb = document.getElementById("gameServersTbody");
+  if (!tb) return;
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">' + (gameServersRequiresMember ? 'Akun ini belum memiliki Membership aktif.' : 'Tidak ada server game yang cocok.') + '</td></tr>';
+    return;
+  }
+  tb.innerHTML = list.map((s, i) => {
+    const modeBadge = s.needsJoinServer
+      ? '<span class="pill warn">Perlu Join Server</span>'
+      : '<span class="pill ok">Tanpa Join Server</span>';
+    const gameLinkHtml = s.gameUrl
+      ? '<div class="btn-row"><a class="btn-pill sm" target="_blank" href="' + esc(s.gameUrl) + '">Buka ↗</a><button class="btn-pill sm" onclick="copyText(\\'' + esc(s.gameUrl).replace(/'/g, "") + '\\',\\'Link Game\\')">Salin</button></div>'
+      : '-';
+    let psHtml = '';
+    if (!s.needsJoinServer) {
+      psHtml = '<span class="muted">Gift langsung tanpa PS</span>';
+    } else {
+      if (s.gamePrivateServerUrl) {
+        psHtml += '<div class="btn-row" style="margin-bottom:4px;"><a class="btn-pill sm obsidian" target="_blank" href="' + esc(s.gamePrivateServerUrl) + '">Join PS ↗</a><button class="btn-pill sm" onclick="copyText(\\'' + esc(s.gamePrivateServerUrl).replace(/'/g, "") + '\\',\\'Link Private Server\\')">Salin Link</button></div>';
+      }
+      if (s.gamePrivateServerCode) {
+        psHtml += '<div class="btn-row"><code>' + esc(s.gamePrivateServerCode) + '</code><button class="btn-pill sm" onclick="copyText(\\'' + esc(s.gamePrivateServerCode).replace(/'/g, "") + '\\',\\'Kode Server\\')">Salin Kode</button></div>';
+      }
+      if (!psHtml) psHtml = '<span class="muted">Belum ada link server</span>';
+    }
+    return '<tr><td>' + (i + 1) + '</td><td><div style="display:flex;align-items:center;gap:10px;">' +
+      (s.thumbnailUrl ? '<img src="' + esc(s.thumbnailUrl) + '" style="width:40px;height:26px;border-radius:6px;object-fit:cover;background:var(--bg-recessed);" loading="lazy" />' : '') +
+      '<div><strong>' + esc(s.name) + '</strong><div class="muted" style="font-size:11px;"><code>' + esc(s.slug) + '</code></div></div></div></td>' +
+      '<td>' + modeBadge + '</td><td>' + gameLinkHtml + '</td><td>' + psHtml + '</td></tr>';
+  }).join("");
+}
+
 function renderCatalogTable() {
+  if (activeCatalogCat === "gameservers") { renderGameServersTable(); return; }
   const q = (document.getElementById("catFilter")?.value || "").toLowerCase().trim();
   const sortMode = document.getElementById("catSort")?.value || "popular";
   const rows = [];

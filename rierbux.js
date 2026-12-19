@@ -704,6 +704,56 @@ class RierBuxBot {
     return { html, rsc: extractRscText(html), status: res.status };
   }
 
+  /**
+   * Ambil payload RSC Flight langsung via header `RSC: 1` (-> `text/x-component`).
+   * ~4-5x lebih ringan dari HTML penuh (85 KB vs 400 KB di /private-servers) karena
+   * tanpa markup, inline <script> & preload chunk. Isinya JSON flight yang sama persis.
+   * Otomatis fallback ke fetchPageRsc() (HTML) kalau server balas HTML / non-flight.
+   */
+  async fetchPageFlight(pagePath, { requireAuth = false, _retried = false } = {}) {
+    if (requireAuth) await this.ensureAuth();
+    const fullUrl = pagePath.startsWith("http") ? pagePath : `${this.baseUrl}${pagePath}`;
+
+    let res;
+    try {
+      res = await fetch(fullUrl, {
+        headers: this.baseHeaders({
+          accept: "text/x-component",
+          rsc: "1",
+          referer: `${this.baseUrl}/`,
+        }),
+        redirect: "manual",
+      });
+    } catch {
+      // Network error -> coba jalur HTML biasa
+      return this.fetchPageRsc(pagePath, { requireAuth });
+    }
+    this.absorbSetCookies(res);
+
+    // Sesi expired -> diarahkan ke /login
+    const loc = res.headers.get("location") || "";
+    if (res.status >= 300 && res.status < 400 && loc.includes("/login")) {
+      if (requireAuth && !_retried && this.email && this.password) {
+        await this.loginWithEmail(this.email, this.password);
+        return this.fetchPageFlight(pagePath, { requireAuth, _retried: true });
+      }
+      throw new Error(`Sesi tidak valid / diarahkan ke ${loc}. Jalankan 'node rierbux.js login'.`);
+    }
+    if (res.status >= 300 && res.status < 400 && loc) {
+      return this.fetchPageFlight(loc, { requireAuth, _retried: true });
+    }
+
+    const ct = res.headers.get("content-type") || "";
+    const body = await res.text();
+
+    // Bukan flight (HTML/error/kosong) -> fallback ke HTML scraping lama
+    if (!res.ok || !ct.includes("text/x-component") || !body.trim()) {
+      return this.fetchPageRsc(pagePath, { requireAuth });
+    }
+
+    return { html: "", rsc: extractRscText(body), status: res.status, flight: true };
+  }
+
   // ── Next.js Server Action Engine + Auto-Refresh ───────────────────────────
   async refreshActionIds(pages = [
     "/",
@@ -718,6 +768,7 @@ class RierBuxBot {
     "/coins",
     "/orders",
     "/chat",
+    "/game-servers",
     "/profile",
     "/reviews",
     "/settings/api",
@@ -1086,12 +1137,45 @@ class RierBuxBot {
   async getStock() {
     const r = await this.fetchJson("/api/products/robux-stock");
     if (!r.ok || !r.json?.data) throw new Error(`Gagal cek stok (HTTP ${r.status})`);
-    return r.json.data;
+    const norm = (h) => {
+      if (!h || typeof h !== "object") return h;
+      // RierBux update Des 2026: field `stock` diganti `total` + tambah `maxOrder` & `minOrder`
+      const val = h.total !== undefined ? h.total : (h.stock !== undefined ? h.stock : null);
+      return {
+        ...h,
+        total: val,
+        stock: val,
+        maxOrder: h.maxOrder !== undefined ? h.maxOrder : val,
+        minOrder: h.minOrder !== undefined ? h.minOrder : null,
+      };
+    };
+    const raw = r.json.data;
+    return {
+      ...raw,
+      manual: norm(raw.manual),
+      handlerStocks: Array.isArray(raw.handlerStocks) ? raw.handlerStocks.map(norm) : [],
+    };
+  }
+
+  async getStoreStatus() {
+    const r = await this.fetchJson("/api/store/status");
+    if (r.ok && r.json?.data) return r.json.data;
+    // Fallback jika endpoint lama masih ada di mirror lain
+    const rOld = await this.fetchJson("/api/store/notice");
+    if (rOld.ok && rOld.json?.data) {
+      return { storeOpen: true, notice: rOld.json.data, admin: null };
+    }
+    return null;
   }
 
   async getStoreNotice() {
-    const r = await this.fetchJson("/api/store/notice");
-    return r.json?.data || null;
+    const st = await this.getStoreStatus();
+    if (!st) return null;
+    if (st.notice && st.notice.message) return st.notice;
+    if (st.storeOpen === false) {
+      return { kind: "store-closed", message: "Toko RierBux sedang tutup sementara.", link: null };
+    }
+    return null;
   }
 
   async getV1Products({ page = 1, limit = 100, deliveryMethod, product, search, available } = {}) {
@@ -1292,9 +1376,13 @@ class RierBuxBot {
     };
   }
 
-  /** Ambil 60 game populer Private Server lengkap dengan thumbnail, productItemId & harga */
+  /**
+   * Ambil 60 game populer Private Server lengkap dengan thumbnail, productItemId & harga.
+   * Pakai RSC Flight (`RSC: 1`) -> ~85 KB, bukan HTML penuh ~400 KB. Endpoint ini publik,
+   * jadi jalan tanpa cookie login sekalipun.
+   */
   async getPopularPrivateServers() {
-    const { rsc } = await this.fetchPageRsc("/private-servers", { requireAuth: false });
+    const { rsc } = await this.fetchPageFlight("/private-servers", { requireAuth: false });
     const lists = findAllJsonValuesByKey(rsc, "initialGames");
     const games = lists.find((a) => Array.isArray(a) && a.length > 0 && a[0]?.rootPlaceId) || [];
     return games.map((g) => ({
@@ -1419,10 +1507,10 @@ class RierBuxBot {
     return r.json.data;
   }
 
-  /** Detail & harga Private Server berdasarkan rootPlaceId */
+  /** Detail & harga Private Server berdasarkan rootPlaceId (via RSC Flight, ~65 KB) */
   async getPrivateServerDetail(rootPlaceId) {
     const pagePath = `/private-servers/${rootPlaceId}`;
-    const { rsc } = await this.fetchPageRsc(pagePath, { requireAuth: false });
+    const { rsc } = await this.fetchPageFlight(pagePath, { requireAuth: false });
 
     const items = [];
     const variations = findAllJsonValuesByKey(rsc, "variations").find(
@@ -2505,17 +2593,37 @@ class RierBuxBot {
     return { ...res.data, redirectUrl: res.redirectUrl };
   }
 
-  async getMemberGameServers() {
-    const { rsc } = await this.fetchPageRsc("/membership/game-servers", { requireAuth: true });
-    const servers = findAllJsonValuesByKey(rsc, "products").find((a) => Array.isArray(a) && a.length > 0) ||
-      findAllJsonValuesByKey(rsc, "servers").find((a) => Array.isArray(a)) || [];
+  /** Daftar Link Game + Link/Kode Private Server semua produk (https://rierbux.com/game-servers) */
+  async getGameServers() {
+    const { rsc } = await this.fetchPageRsc("/game-servers", { requireAuth: true });
+    const rawList =
+      findAllJsonValuesByKey(rsc, "gameServers").find((a) => Array.isArray(a) && a.length > 0) ||
+      findAllJsonValuesByKey(rsc, "products").find((a) => Array.isArray(a) && a.length > 0 && a[0]?.gameUrl !== undefined) ||
+      findAllJsonValuesByKey(rsc, "servers").find((a) => Array.isArray(a) && a.length > 0) ||
+      [];
+    const requiresMembership = rawList.length === 0 && /Khusus Member|Upgrade Membership/i.test(rsc);
+    const servers = rawList.map((s) => ({
+      id: s.id ?? null,
+      slug: s.slug || "",
+      name: s.name || "",
+      thumbnailPath: s.thumbnailPath || s.imagePath || null,
+      thumbnailUrl: toUploadUrl(s.thumbnailPath || s.imagePath),
+      passiveDelivery: s.passiveDelivery ?? "none",
+      needsJoinServer: (s.passiveDelivery ?? "none") === "none",
+      gameUrl: s.gameUrl || null,
+      gamePrivateServerUrl: s.gamePrivateServerUrl || null,
+      gamePrivateServerCode: s.gamePrivateServerCode || null,
+    }));
     return {
-      isMember: servers.length > 0,
-      servers: servers.map((s) => ({
-        ...s,
-        thumbnailUrl: toUploadUrl(s.thumbnailPath || s.imagePath),
-      })),
+      isMember: !requiresMembership && servers.length > 0,
+      requiresMembership,
+      total: servers.length,
+      servers,
     };
+  }
+
+  async getMemberGameServers() {
+    return this.getGameServers();
   }
 
   /** Notifikasi Email & Push (/settings/notifications) */
@@ -2819,9 +2927,11 @@ function printStockTable(stock) {
   const all = [stock.manual, ...(stock.handlerStocks || [])].filter(Boolean);
   for (const h of all) {
     const icon = h.status === "ready" ? "✅" : "❌";
-    const st = h.stock === null ? "Unlimited / Ready" : fmtNum(h.stock);
+    const qty = h.total !== undefined ? h.total : h.stock;
+    const st = qty === null || qty === undefined ? "Unlimited / Ready" : fmtNum(qty);
+    const maxNote = h.maxOrder !== null && h.maxOrder !== undefined && h.maxOrder !== qty ? ` (maks/order: ${fmtNum(h.maxOrder)})` : "";
     const blk = h.purchaseBlock ? ` [BLOCKED: ${h.purchaseBlock}]` : "";
-    console.log(`  ${icon} ${h.handlerId.padEnd(18)} | Status: ${h.status.toUpperCase().padEnd(6)} | Stok: ${st}${blk}`);
+    console.log(`  ${icon} ${h.handlerId.padEnd(18)} | Status: ${h.status.toUpperCase().padEnd(11)} | Stok: ${st}${maxNote}${blk}`);
   }
 }
 

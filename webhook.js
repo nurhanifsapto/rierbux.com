@@ -324,6 +324,7 @@ async function reportResultToSheet({ ref, status, order, endingBalance, error })
     product: order?.product || "",
     item: order?.itemName ? `${order.itemName}${order.quantity > 1 ? ` x${order.quantity}` : ""}` : "",
     player_id: order?.roblox?.username || order?.placeId || "",
+    sn: order?.sn || "",
     amount: order?.expectedTotal !== undefined && order?.expectedTotal !== "" ? String(order.expectedTotal) : "",
     ending_balance: endingBalance !== undefined && endingBalance !== null ? String(endingBalance) : "",
     order_url: order?.orderUrl || "",
@@ -438,7 +439,10 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
             workerState.lastSaldo = String(bal.riercoins);
           }
           if (st?.manual) {
-            workerState.lastStockStr = `manual=${st.manual.stock}`;
+            const manVal = st.manual.total !== undefined ? st.manual.total : st.manual.stock;
+            if (manVal !== null && manVal !== undefined) {
+              workerState.lastStockStr = `manual=${manVal}`;
+            }
           }
         } catch {}
       }
@@ -625,6 +629,14 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
               } catch {}
 
               if (classified.status === "SUCCESS") {
+                let psLink = "";
+                try {
+                  const det = await bot.getOrderDetail(row.t_id);
+                  const links = (det?.order?.items || det?.items || [])
+                    .map((i) => i.deliveryInfo?.link)
+                    .filter(Boolean);
+                  if (links.length) psLink = links.join(" | ");
+                } catch {}
                 workerState.processed += 1;
                 await reportResultToSheet({
                   ref: row.ref,
@@ -634,12 +646,13 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
                     product: row.product,
                     itemName: row.item,
                     roblox: { username: row.player_id },
+                    sn: psLink,
                     expectedTotal: row.amount || undefined,
                     orderUrl: row.order_url,
                   },
                   endingBalance: endingBal,
                 });
-                console.log(`✅ [DELIVERED] ref=${row.ref} | OrderID=#${row.t_id} → SUCCESS`);
+                console.log(`✅ [DELIVERED] ref=${row.ref} | OrderID=#${row.t_id} → SUCCESS${psLink ? ` | PS Link=${psLink}` : ""}`);
               } else {
                 let failReason = classified.reason || "Order gagal dikirim di RierBux";
                 try {

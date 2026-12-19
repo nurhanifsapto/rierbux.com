@@ -157,19 +157,24 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
 
         let cartCount = 0;
         let chatUnread = 0;
-        let storeNotice = null;
+        let storeStatus = null;
         if (loggedIn) {
-          const [cc, cs, sn] = await Promise.all([
+          const [cc, cs, ss] = await Promise.all([
             bot.getCartCount().catch(() => 0),
             bot.getChatState().catch(() => null),
-            bot.getStoreNotice().catch(() => null),
+            bot.getStoreStatus().catch(() => null),
           ]);
           cartCount = cc;
           chatUnread = Number(cs?.unread || 0);
-          storeNotice = sn;
+          storeStatus = ss;
         } else {
-          storeNotice = await bot.getStoreNotice().catch(() => null);
+          storeStatus = await bot.getStoreStatus().catch(() => null);
         }
+        const storeNotice = storeStatus?.notice?.message
+          ? storeStatus.notice
+          : storeStatus?.storeOpen === false
+            ? { kind: "store-closed", message: "Toko RierBux sedang tutup sementara.", link: null }
+            : null;
 
         return sendJson(res, 200, {
           ok: true,
@@ -183,6 +188,7 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
           balanceSource,
           cartCount,
           chatUnread,
+          storeStatus,
           storeNotice,
           stock,
           productsCount: cache.products ? cache.products.length : 165,
@@ -740,9 +746,36 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
         return sendJson(res, 200, { ok: true, ...(await bot.getAddFriendQueue()) });
       }
 
-      if (req.method === "GET" && pathname === "/api/store-notice") {
+      if (req.method === "GET" && (pathname === "/api/store-notice" || pathname === "/api/store-status")) {
         if (!checkAuth(req, res)) return;
-        return sendJson(res, 200, { ok: true, notice: await bot.getStoreNotice() });
+        const status = await bot.getStoreStatus();
+        return sendJson(res, 200, { ok: true, status, notice: status?.notice || null });
+      }
+
+      if (req.method === "GET" && pathname === "/api/game-servers") {
+        if (!checkAuth(req, res)) return;
+        const data = await bot.getGameServers();
+        const q = String(u.searchParams.get("q") || "").toLowerCase().trim();
+        const onlyWithServer = u.searchParams.get("onlyWithServer") === "1";
+        let list = data.servers || [];
+        if (q) {
+          list = list.filter(
+            (s) =>
+              s.name.toLowerCase().includes(q) ||
+              s.slug.toLowerCase().includes(q) ||
+              String(s.gamePrivateServerCode || "").toLowerCase().includes(q)
+          );
+        }
+        if (onlyWithServer) {
+          list = list.filter((s) => Boolean(s.gamePrivateServerUrl || s.gamePrivateServerCode));
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          isMember: data.isMember,
+          requiresMembership: data.requiresMembership,
+          total: list.length,
+          servers: list,
+        });
       }
 
       if (req.method === "GET" && pathname === "/api/leaderboard") {
