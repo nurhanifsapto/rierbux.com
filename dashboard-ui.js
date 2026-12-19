@@ -2128,10 +2128,12 @@ function renderCatalogTable() {
 
   if (activeCatalogCat === "all" || activeCatalogCat === "game") {
     for (const p of allProducts) {
+      const joinTag = p.needsJoinServer === true ? ' <span class="pill warn">Join Server</span>' : (p.needsJoinServer === false ? ' <span class="pill ok">Tanpa Join</span>' : '');
       rows.push({
         cat: "game",
         catLabel: "Game Pass",
         catCls: "pos",
+        extraBadge: joinTag,
         name: p.name,
         slugOrId: p.slug,
         thumb: p.thumbnailUrl || "",
@@ -2229,7 +2231,7 @@ function renderCatalogTable() {
     '<tr><td>' + (i + 1) + '</td><td><div style="display:flex;align-items:center;gap:10px;">' +
     (r.thumb ? '<img src="' + esc(r.thumb) + '" style="width:40px;height:26px;border-radius:6px;object-fit:cover;background:var(--bg-recessed);" loading="lazy" />' : '') +
     '<strong>' + esc(r.name) + '</strong></div></td>' +
-    '<td><span class="pill ' + r.catCls + '">' + esc(r.catLabel) + '</span></td>' +
+    '<td><span class="pill ' + r.catCls + '">' + esc(r.catLabel) + '</span>' + (r.extraBadge || '') + '</td>' +
     '<td><code>' + esc(r.slugOrId) + '</code></td>' +
     '<td><strong>' + esc(r.priceText) + '</strong></td>' +
     '<td class="muted">' + esc(r.metaText) + '</td>' +

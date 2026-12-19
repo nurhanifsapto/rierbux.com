@@ -61,6 +61,39 @@ const srv=http.createServer((req,res)=>{
   assert.strictEqual(tertandai,true,"error transport wajib bertanda jawabanTidakSampai");
   console.log("✓ error transport bertanda jawabanTidakSampai (bahan pemulihan klaim)");
 
+  // 5) Format Brand GerbangAPI bersih tanpa "-" slug + info Join Server / Tanpa Join,
+  //    dan parseOrderSpec harus tetap mengambil slug kanonis dari item_code & menormalisasi nama bersih.
+  assert.strictEqual(w.formatGerbangBrand({ slug: "fish-it", name: "Fish It!", needsJoinServer: true }), "Fish It! (Join Server)");
+  assert.strictEqual(w.formatGerbangBrand({ slug: "blox-fruits", name: "Blox Fruits", needsJoinServer: false }), "Blox Fruits (Tanpa Join)");
+  assert.strictEqual(w.formatGerbangBrand({ slug: "robux-5-hari", name: "robux-5-hari", needsJoinServer: null }), "Robux 5 Hari");
+  assert.strictEqual(w.formatGerbangBrand({ slug: "robux-instan", name: "robux-instan", needsJoinServer: null }), "Robux Instan");
+  assert.strictEqual(w.formatGerbangBrand({ slug: "robux-transfer", name: "robux-transfer", needsJoinServer: null }), "Robux Transfer");
+  assert.strictEqual(w.formatGerbangBrand({ slug: "private-server", name: "private-server", needsJoinServer: null }), "Private Server");
+  assert.strictEqual(w.formatGerbangBrand({ slug: "drag-drive-simulator", name: "drag-drive-simulator", needsJoinServer: true }), "Drag Drive Simulator (Join Server)");
+
+  const sp1 = w.parseOrderSpec({ product_id: "Drag Drive Simulator (Join Server)", item_code: "drag-drive-simulator__1570", user_id: "vocblanja" });
+  assert.strictEqual(sp1.type, "product");
+  assert.strictEqual(sp1.slug, "drag-drive-simulator");
+  assert.strictEqual(sp1.itemId, 1570);
+
+  const sp2 = w.parseOrderSpec({ product_id: "Blox Fruits (Tanpa Join)", item_code: "blox-fruits__42", user_id: "vocblanja" });
+  assert.strictEqual(sp2.type, "product");
+  assert.strictEqual(sp2.slug, "blox-fruits");
+  assert.strictEqual(sp2.itemId, 42);
+
+  const sp3 = w.parseOrderSpec({ product_id: "Robux 5 Hari", item_code: "robux-5-hari__1", user_id: "vocblanja", zone_id: "100" });
+  assert.strictEqual(sp3.type, "robux-5d");
+  assert.strictEqual(sp3.quantity, 100);
+
+  const sp4 = w.parseOrderSpec({ product_id: "Robux Transfer", item_code: "100", user_id: "vocblanja" });
+  assert.strictEqual(sp4.type, "robux-transfer");
+  assert.strictEqual(sp4.quantity, 100);
+
+  const sp5 = w.parseOrderSpec({ product_id: "drag-drive-simulator", item_code: "drag-drive-simulator__1570", user_id: "vocblanja" });
+  assert.strictEqual(sp5.slug, "drag-drive-simulator");
+  assert.strictEqual(sp5.itemId, 1570);
+  console.log("✓ formatGerbangBrand & parseOrderSpec (brand bersih + legacy slug) lulus");
+
   fs.rmSync(dir,{recursive:true,force:true});
   console.log("\nSEMUA UJI LULUS");
 })().catch(e=>{ console.error("GAGAL:",e.message); process.exit(1); });

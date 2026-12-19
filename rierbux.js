@@ -1276,8 +1276,9 @@ class RierBuxBot {
           return {
             slug: clean,
             pagePath,
-            name: items[0].product?.name || clean,
+            name: cleanProductDisplayName(clean, items[0].product?.name),
             isTopup,
+            needsJoinServer: isTopup ? false : null,
             source: "api_v1",
             variations: [...byVar.entries()].map(([name, list]) => ({ name, items: list })),
             allItems: items,
@@ -1368,8 +1369,9 @@ class RierBuxBot {
     return {
       slug: clean,
       pagePath,
-      name: productName,
+      name: cleanProductDisplayName(clean, productName),
       isTopup,
+      needsJoinServer: isTopup ? false : detectNeedsJoinServerFromRsc(rsc),
       source: "rsc",
       variations,
       allItems,
@@ -2729,6 +2731,34 @@ class RierBuxBot {
   }
 }
 
+const SPECIAL_PRODUCT_NAMES = {
+  "robux-5-hari": "Robux 5 Hari",
+  "robux-instan": "Robux Instan",
+  "robux-transfer": "Robux Transfer",
+  "private-server": "Private Server",
+  limited: "Item Limiteds",
+};
+
+function cleanProductDisplayName(slug, rawName) {
+  const s = String(slug || "").trim().toLowerCase();
+  if (SPECIAL_PRODUCT_NAMES[s]) return SPECIAL_PRODUCT_NAMES[s];
+  const n = String(rawName || "").trim();
+  if (n && n.toLowerCase() !== s) return n;
+  if (!s) return n || "Produk";
+  return s
+    .split("-")
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
+function detectNeedsJoinServerFromRsc(rsc) {
+  if (!rsc) return null;
+  if (rsc.includes('"Join server"')) return true;
+  if (rsc.includes('"Tinggal tunggu"')) return false;
+  return null;
+}
+
 function extractOrderPublicId(str) {
   if (!str) return null;
   const m = String(str).match(/\/orders\/(RB-[A-Z0-9]+)/i);
@@ -2752,6 +2782,19 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
 
   let allItems = [];
   let source = "rsc";
+  const joinMap = new Map();
+
+  // Fast path #1: jika akun punya Membership, /game-servers langsung kasih status join server semua game dalam 1 request!
+  if (bot.jar.size() > 0) {
+    try {
+      const gs = await bot.getGameServers();
+      for (const s of gs.servers || []) {
+        if (s.slug && typeof s.needsJoinServer === "boolean") {
+          joinMap.set(s.slug, s.needsJoinServer);
+        }
+      }
+    } catch {}
+  }
 
   // Jika ada API Key resmi, kita dapet SELURUH item & harga dari /api/v1/products hanya dalam beberapa detik!
   if (bot.apiKey) {
@@ -2771,7 +2814,7 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
         try {
           const d = await bot.getProductDetail(s);
           d.allItems.forEach((it) =>
-            allItems.push({ ...it, product: { slug: s, name: d.name }, deliveryMethod: s })
+            allItems.push({ ...it, product: { slug: s, name: cleanProductDisplayName(s, d.name) }, deliveryMethod: s })
           );
         } catch {}
       })
@@ -2785,8 +2828,9 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
           batch.map(async (p) => {
             try {
               const d = await bot.getProductDetail(p.slug);
+              if (typeof d.needsJoinServer === "boolean") joinMap.set(p.slug, d.needsJoinServer);
               d.allItems.forEach((it) =>
-                allItems.push({ ...it, product: { slug: p.slug, name: d.name }, deliveryMethod: it.handler || "gift-in-game" })
+                allItems.push({ ...it, product: { slug: p.slug, name: cleanProductDisplayName(p.slug, p.name || d.name) }, deliveryMethod: it.handler || "gift-in-game" })
               );
             } catch {}
           })
@@ -2841,14 +2885,38 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
   // Kelompokkan item per slug produk
   const bySlug = new Map();
   for (const p of storeProducts) {
-    bySlug.set(p.slug, { ...p, items: [] });
+    bySlug.set(p.slug, { ...p, name: cleanProductDisplayName(p.slug, p.name), items: [] });
   }
   for (const it of allItems) {
     const slug = it.product?.slug || it.deliveryMethod || "unknown";
     if (!bySlug.has(slug)) {
-      bySlug.set(slug, { slug, name: it.product?.name || slug, items: [] });
+      bySlug.set(slug, { slug, name: cleanProductDisplayName(slug, it.product?.name), items: [] });
     }
     bySlug.get(slug).items.push(it);
+  }
+
+  // Fast path #2: cek status Join Server vs Tanpa Join via RSC Flight (publik, batch 15 ~4 detik untuk semua game!)
+  const missingJoinSlugs = [...bySlug.keys()].filter(
+    (s) => !SPECIAL_PRODUCT_NAMES[s] && s !== "unknown" && !joinMap.has(s) && (bySlug.get(s).items || []).length > 0
+  );
+  if (missingJoinSlugs.length > 0) {
+    for (let i = 0; i < missingJoinSlugs.length; i += 15) {
+      const batch = missingJoinSlugs.slice(i, i + 15);
+      await Promise.all(
+        batch.map(async (slug) => {
+          try {
+            const { rsc } = await bot.fetchPageFlight(`/products/${slug}`, { requireAuth: false });
+            const needs = detectNeedsJoinServerFromRsc(rsc);
+            if (typeof needs === "boolean") joinMap.set(slug, needs);
+          } catch {}
+        })
+      );
+    }
+  }
+
+  for (const [slug, prod] of bySlug.entries()) {
+    prod.name = cleanProductDisplayName(slug, prod.name);
+    prod.needsJoinServer = SPECIAL_PRODUCT_NAMES[slug] ? null : (joinMap.has(slug) ? joinMap.get(slug) : null);
   }
 
   const catalog = {
@@ -4101,6 +4169,8 @@ module.exports = {
   CookieJar,
   DEFAULT_ACTION_IDS,
   syncCatalog,
+  cleanProductDisplayName,
+  detectNeedsJoinServerFromRsc,
   fmtRp,
   fmtNum,
   fmtWIB,

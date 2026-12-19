@@ -103,17 +103,67 @@ async function sendOutboundWebhook(eventPayload) {
  *   - user_id    : username Roblox tujuan (atau rootPlaceId untuk private-server)
  *   - zone_id    : opsional (quantity, atau gamePassId untuk robux-5-hari, atau password untuk robux-instan)
  */
+const SPECIAL_BRAND_NAMES = {
+  "robux-5-hari": "Robux 5 Hari",
+  "robux-instan": "Robux Instan",
+  "robux-transfer": "Robux Transfer",
+  "private-server": "Private Server",
+  limited: "Item Limiteds",
+};
+
+/**
+ * Format nama BRAND yang rapi untuk GerbangAPI (tanpa tanda "-" slug) + info Join Server / Tanpa Join.
+ * Contoh:
+ *   - fish-it (needsJoinServer: true)  → "Fish It! (Join Server)"
+ *   - blox-fruits (needsJoinServer: false) → "Blox Fruits (Tanpa Join)"
+ *   - robux-5-hari → "Robux 5 Hari"
+ *   - robux-instan → "Robux Instan"
+ */
+function formatGerbangBrand(product) {
+  const slug = String(product?.slug || "").trim().toLowerCase();
+  if (SPECIAL_BRAND_NAMES[slug]) return SPECIAL_BRAND_NAMES[slug];
+  let baseName = String(product?.name || "").trim();
+  if (!baseName || baseName.toLowerCase() === slug) {
+    baseName = slug
+      .split("-")
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join(" ");
+  }
+  // Bersihkan kalau masih ada tag lama supaya tidak dobel
+  baseName = baseName.replace(/\s*\((?:Join Server|Tanpa Join)\)\s*$/i, "").trim();
+  if (product?.needsJoinServer === true) return `${baseName} (Join Server)`;
+  if (product?.needsJoinServer === false) return `${baseName} (Tanpa Join)`;
+  return baseName || slug;
+}
+
+function normalizeProductSlug(raw) {
+  const s = String(raw || "")
+    .replace(/\s*\((?:Join Server|Tanpa Join)\)\s*$/i, "")
+    .trim()
+    .toLowerCase();
+  if (!s) return "";
+  if (s === "robux 5 hari" || s === "robux-5-hari" || s === "robux-5d") return "robux-5-hari";
+  if (s === "robux instan" || s === "robux-instan" || s === "robux-instant") return "robux-instan";
+  if (s === "robux transfer" || s === "robux-transfer") return "robux-transfer";
+  if (s === "private server" || s === "private-server" || s === "private-servers") return "private-server";
+  if (s === "item limiteds" || s === "limited" || s === "limiteds") return "limited";
+  if (/^[a-z0-9-]+$/.test(s)) return s;
+  return s.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
 function parseOrderSpec(order) {
-  let slug = String(order.product_id || order.slug || "").trim().toLowerCase();
+  let slug = normalizeProductSlug(order.product_id || order.slug || "");
   const rawCode = String(order.item_code || order.itemId || "").trim();
   let itemId = undefined;
   let qty = Number(order.quantity || 0) || 1;
   let type = String(order.type || "").trim().toLowerCase();
 
-  // Support format "slug__itemId" atau "slug__itemId__qty"
+  // Support format "slug__itemId" atau "slug__itemId__qty" — selalu utamakan slug kanonis dari item_code
+  // agar tetap 100% aman meskipun product_id berisi nama brand bersih ("Fish It! (Join Server)").
   if (rawCode.includes("__")) {
     const parts = rawCode.split("__");
-    if (!slug) slug = parts[0].toLowerCase();
+    if (parts[0]) slug = parts[0].trim().toLowerCase();
     if (/^\d+$/.test(parts[1])) itemId = Number(parts[1]);
     if (parts[2] && /^\d+$/.test(parts[2])) qty = Number(parts[2]);
   } else if (/^\d+$/.test(rawCode)) {
@@ -179,10 +229,11 @@ async function uploadCatalogToSheet(catalog) {
   if (!process.env.GSHEET_WEBHOOK_URL || !process.env.GSHEET_SECRET) return null;
   const rows = [];
   for (const p of catalog.products || []) {
+    const brand = formatGerbangBrand(p);
     for (const it of p.items || []) {
       rows.push({
-        product_id: p.slug,
-        product_name: p.name,
+        product_id: brand,
+        product_name: brand,
         item_code: `${p.slug}__${it.id}`,
         name: `${it.variation && it.variation !== "Default" ? `[${it.variation}] ` : ""}${it.name}`,
         amount: Number(it.price ?? it.unitPrice ?? 0),
@@ -705,6 +756,8 @@ module.exports = {
   bacaHasilTertunda,
   sendOutboundWebhook,
   parseOrderSpec,
+  formatGerbangBrand,
+  normalizeProductSlug,
   classifyDeliveryStatus,
   uploadCatalogToSheet,
   reportResultToSheet,

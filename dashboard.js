@@ -256,7 +256,24 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
         if (!checkAuth(req, res)) return;
         const fresh = u.searchParams.get("fresh") === "1";
         if (fresh || !cache.products || Date.now() - cache.productsAt > 5 * 60_000) {
-          cache.products = await bot.getStoreProductsList();
+          const list = await bot.getStoreProductsList();
+          // Perkaya dengan status needsJoinServer dari products.json jika sudah pernah disync
+          let joinBySlug = new Map();
+          try {
+            const pPath = path.resolve(__dirname, "products.json");
+            if (fs.existsSync(pPath)) {
+              const saved = JSON.parse(fs.readFileSync(pPath, "utf8"));
+              for (const sp of saved.products || []) {
+                if (sp.slug && typeof sp.needsJoinServer === "boolean") {
+                  joinBySlug.set(sp.slug, sp.needsJoinServer);
+                }
+              }
+            }
+          } catch {}
+          cache.products = list.map((p) => ({
+            ...p,
+            needsJoinServer: joinBySlug.has(p.slug) ? joinBySlug.get(p.slug) : (p.needsJoinServer ?? null),
+          }));
           cache.productsAt = Date.now();
         }
         const q = String(u.searchParams.get("q") || "").toLowerCase().trim();
