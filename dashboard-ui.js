@@ -2467,13 +2467,16 @@ function renderItems() {
   if (!list.length) { el.innerHTML = '<div class="muted" style="padding:12px 4px;">Tidak ada item tersedia.</div>'; return; }
   el.innerHTML = list.map(it => {
     const act = selItem && selItem.id === it.id ? " active" : "";
-    const out = it.available === false ? " out" : "";
-    const meta = it.stock !== null && it.stock !== undefined ? ("Stok " + it.stock) : (it.robuxPrice ? fmtNum(it.robuxPrice) + " R$" : "");
+    const isOut = it.available === false || (it.stock !== null && it.stock !== undefined && Number(it.stock) <= 0 && !it.isPreorder);
+    const out = isOut ? " out" : "";
+    const meta = isOut
+      ? '<span class="pill neg" style="font-size:10px;padding:2px 7px;">' + esc(it.unavailableReason || "Stok habis") + '</span>'
+      : (it.stock !== null && it.stock !== undefined ? ("Stok " + it.stock) : (it.robuxPrice ? fmtNum(it.robuxPrice) + " R$" : ""));
     return '<div class="item-tile' + act + out + '" onclick="selectItemById(' + it.id + ')">' +
       (it.imageUrl ? '<img class="item-icon" src="' + esc(it.imageUrl) + '" loading="lazy" alt="" />' : '') +
       '<div class="item-body"><div class="it-top"><span>' + esc(it.variation || "Item") + '</span><span>#' + it.id + '</span></div>' +
       '<div class="it-name">' + esc(it.name) + '</div>' +
-      '<div class="it-bottom"><span class="it-price">' + fmtRp(it.price ?? it.unitPrice) + '</span><span class="it-sub">' + esc(meta) + '</span></div></div></div>';
+      '<div class="it-bottom"><span class="it-price">' + fmtRp(it.price ?? it.unitPrice) + '</span><span class="it-sub">' + meta + '</span></div></div></div>';
   }).join("");
 }
 
@@ -2616,6 +2619,9 @@ async function checkGamePassNow() {
 
 async function submitOrder(dryRun) {
   if (!selItem) return toast("warn", "Pilih item produk dulu.");
+  if (!dryRun && (selItem.available === false || (selItem.stock !== null && selItem.stock !== undefined && Number(selItem.stock) <= 0 && !selItem.isPreorder))) {
+    return toast("err", "Item ini sedang tidak tersedia (" + esc(selItem.unavailableReason || "Stok habis") + ").");
+  }
   if (activeCat === "limited") {
     const idx = document.getElementById("smallLimSelect").value;
     const small = smallLimList[Number(idx)];
@@ -3155,7 +3161,8 @@ async function logoutPrompt() {
 async function syncNow() {
   try {
     const d = await api("/api/sync", { method: "POST", body: "{}" });
-    toast("ok", "Sync selesai: " + d.total_products + " produk, " + d.total_items + " item.");
+    const skipNote = d.skipped_unavailable ? (" (" + d.skipped_unavailable + " habis/nonaktif dilewati)") : "";
+    toast("ok", "Sync selesai: " + d.total_products + " produk, " + (d.active_items ?? d.total_items) + " aktif" + skipNote + ".");
     loadProducts();
   } catch (err) { toast("err", esc(err.message)); }
 }

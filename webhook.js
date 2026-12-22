@@ -7,6 +7,7 @@ const https = require("https");
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 
 /**
  * Batas tunggu satu panggilan ke Apps Script.
@@ -224,13 +225,39 @@ function parseOrderSpec(order) {
   return spec;
 }
 
-/** Upload katalog RierBux ke tab "Katalog" Google Sheet v3 */
-async function uploadCatalogToSheet(catalog) {
-  if (!process.env.GSHEET_WEBHOOK_URL || !process.env.GSHEET_SECRET) return null;
+/**
+ * Tentukan apakah 1 item katalog benar-benar aktif & bisa dibeli di rierbux.com (1:1).
+ * Item dengan `stock: 0`, `available: false` ("Stok habis", "Nggak tersedia", "Belum bisa order"),
+ * atau produk nonaktif TIDAK akan diunggah ke tab Katalog agar GerbangAPI otomatis menonaktifkannya.
+ * Pengecualian aman: jika alasan hanya penutupan jam malam ("Toko lagi tutup") & stok tidak 0,
+ * item tetap dipertahankan supaya seluruh katalog tidak kosong tiap malam.
+ */
+function isCatalogItemOrderable(it, product) {
+  if (!it) return false;
+  if (product && product.isActive === false) return false;
+  const stockZero = it.stock !== null && it.stock !== undefined && Number(it.stock) <= 0;
+  if (it.available === false) {
+    const reason = String(it.unavailableReason || "").trim().toLowerCase();
+    if (reason.includes("toko lagi tutup") || reason.includes("toko tutup")) {
+      return !stockZero;
+    }
+    return false;
+  }
+  if (stockZero && !it.isPreorder) return false;
+  return true;
+}
+
+/** Susun baris Katalog Google Sheet v3 (hanya item aktif 1:1) + hash fingerprint untuk diff-sync cepat */
+function buildSheetCatalogRows(catalog) {
   const rows = [];
-  for (const p of catalog.products || []) {
+  let skipped = 0;
+  for (const p of catalog?.products || []) {
     const brand = formatGerbangBrand(p);
     for (const it of p.items || []) {
+      if (!isCatalogItemOrderable(it, p)) {
+        skipped += 1;
+        continue;
+      }
       rows.push({
         product_id: brand,
         product_name: brand,
@@ -241,10 +268,23 @@ async function uploadCatalogToSheet(catalog) {
       });
     }
   }
+  const canonical = rows
+    .map((r) => `${r.item_code}|${r.product_id}|${r.name}|${r.amount}|${r.kind}`)
+    .sort()
+    .join("\n");
+  const fingerprint = crypto.createHash("sha256").update(canonical).digest("hex");
+  return { rows, skipped, fingerprint };
+}
+
+/** Upload katalog RierBux ke tab "Katalog" Google Sheet v3 (hanya item aktif 1:1) */
+async function uploadCatalogToSheet(catalog) {
+  if (!process.env.GSHEET_WEBHOOK_URL || !process.env.GSHEET_SECRET) return null;
+  const { rows, skipped, fingerprint } = buildSheetCatalogRows(catalog);
   const up = await callSheetBridge("catalog", {
     items: rows,
     saldo_topup: catalog.riercoins !== null && catalog.riercoins !== undefined ? String(catalog.riercoins) : undefined,
   });
+  uploadCatalogToSheet.lastMeta = { rows: up.rows ?? rows.length, skipped, fingerprint };
   return up.rows ?? rows.length;
 }
 
@@ -406,6 +446,8 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
   // menumpuk eksekusi. 15 detik terlalu rapat untuk cek delivery; 60 detik sudah jauh dari cukup.
   const deliveryPollMs = Math.max(5000, parseInt(process.env.DELIVERY_POLL_MS || "60000", 10) || 60000);
   const catalogSyncMs = Math.max(5 * 60_000, parseInt(process.env.CATALOG_SYNC_MS || "21600000", 10) || 21600000);
+  // Cek perubahan stok/harga di RierBux tiap 10 menit (tanpa menyentuh Google Sheet jika tidak ada perubahan!)
+  const catalogCheckMs = Math.max(60_000, parseInt(process.env.CATALOG_CHECK_MS || "600000", 10) || 600000);
   const port = parseInt(process.env.HEALTH_PORT || process.env.PORT || "3030", 10) || 3030;
   const host = process.env.DASHBOARD_HOST || "0.0.0.0";
   const secret = (process.env.DASHBOARD_SECRET || process.env.GSHEET_SECRET || "").trim();
@@ -421,7 +463,10 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
     lastSaldo: null,
     lastStockStr: null,
     catalogRows: 0,
+    catalogSkipped: 0,
     lastCatalogSyncAt: 0,
+    lastCatalogCheckAt: 0,
+    lastCatalogHash: null,
     lastDeliveryPollAt: 0,
     lastMetaRefreshAt: 0,
     lastSentSaldo: null,
@@ -461,13 +506,17 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
     return;
   }
 
-  // Initial catalog sync ke Google Sheet jika tersedia (ambil semua 165+ game + PS + Limiteds!)
+  // Initial catalog sync ke Google Sheet jika tersedia (ambil semua 165+ game + PS + Limiteds, filter aktif 1:1!)
   try {
     const cat = await syncCatalog(bot, { fetchAllDetails: true });
     if (cat.total_items > 0) {
-      workerState.catalogRows = (await uploadCatalogToSheet(cat)) || 0;
+      const { rows, skipped, fingerprint } = buildSheetCatalogRows(cat);
+      workerState.catalogRows = (await uploadCatalogToSheet(cat)) || rows.length;
+      workerState.catalogSkipped = skipped;
+      workerState.lastCatalogHash = fingerprint;
       workerState.lastCatalogSyncAt = Date.now();
-      console.log(`📦 Katalog awal diunggah ke Google Sheet (${workerState.catalogRows} item).`);
+      workerState.lastCatalogCheckAt = Date.now();
+      console.log(`📦 Katalog awal diunggah ke Google Sheet (${workerState.catalogRows} aktif, ${skipped} stok habis/nonaktif dilewati).`);
     }
   } catch (err) {
     console.log(`⚠️  Sync katalog awal dilewati: ${err.message}`);
@@ -498,16 +547,33 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
         } catch {}
       }
 
-      // Auto-sync katalog. Dulu tiap 30 menit, dan itu mahal: 2000+ baris ditulis ke tab Katalog
-      // sambil memegang ScriptLock. Harga katalog RierBux tidak berubah sesering itu.
-      if (Date.now() - workerState.lastCatalogSyncAt > catalogSyncMs) {
+      // Auto-sync katalog 1:1 berbasis diff:
+      // - Jika API Key resmi aktif, cek perubahan stok/harga di RierBux tiap 10 menit (cuma ~2-3 detik, NOL beban Apps Script).
+      // - Google Sheet HANYA ditulis ulang kalau ada item yang berubah status (mis. stok habis/aktif lagi) atau berubah harga,
+      //   atau saat jadwal forced sync (CATALOG_SYNC_MS, default 6 jam) tercapai.
+      const checkInterval = bot.apiKey ? catalogCheckMs : catalogSyncMs;
+      const dueCheck = Date.now() - workerState.lastCatalogCheckAt >= checkInterval;
+      const dueForced = Date.now() - workerState.lastCatalogSyncAt >= catalogSyncMs;
+      if (dueCheck || dueForced) {
+        workerState.lastCatalogCheckAt = Date.now();
         try {
           const cat = await syncCatalog(bot, { fetchAllDetails: true });
           if (cat.total_items > 0) {
-            workerState.catalogRows = (await uploadCatalogToSheet(cat)) || 0;
+            const { rows, skipped, fingerprint } = buildSheetCatalogRows(cat);
+            const changed = !workerState.lastCatalogHash || fingerprint !== workerState.lastCatalogHash;
+            if (changed || dueForced) {
+              workerState.catalogRows = (await uploadCatalogToSheet(cat)) || rows.length;
+              workerState.catalogSkipped = skipped;
+              workerState.lastCatalogHash = fingerprint;
+              workerState.lastCatalogSyncAt = Date.now();
+              if (changed) {
+                console.log(`🔄 [CATALOG SYNC 1:1] Perubahan stok/harga terdeteksi → Google Sheet diperbarui (${workerState.catalogRows} aktif, ${skipped} habis/nonaktif dilewati).`);
+              }
+            }
           }
-          workerState.lastCatalogSyncAt = Date.now();
-        } catch {}
+        } catch (err) {
+          console.error(`⚠️  [CATALOG CHECK] ${err.message}`);
+        }
       }
 
       workerState.lastPollAt = fmtWIB();
@@ -758,6 +824,8 @@ module.exports = {
   parseOrderSpec,
   formatGerbangBrand,
   normalizeProductSlug,
+  isCatalogItemOrderable,
+  buildSheetCatalogRows,
   classifyDeliveryStatus,
   uploadCatalogToSheet,
   reportResultToSheet,

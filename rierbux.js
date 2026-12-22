@@ -1294,6 +1294,18 @@ class RierBuxBot {
     let productName = clean;
     const ldMatch = rsc.match(/"@type":"Product","name":"([^"]+)"/);
     if (ldMatch) productName = ldMatch[1];
+    const productInactive = /"isProductActive":false/.test(rsc);
+    const nowMs = Date.now();
+    const evalItemAvail = (it) => {
+      const stockZero = it.stock !== null && it.stock !== undefined && Number(it.stock) <= 0;
+      const rawUntil = typeof it.availableUntil === "string" ? it.availableUntil.replace(/^\$D/, "") : it.availableUntil;
+      const expired = Boolean(rawUntil && !Number.isNaN(Date.parse(rawUntil)) && Date.parse(rawUntil) <= nowMs);
+      const isPreorder = Boolean(it.isPreorder);
+      if (productInactive) return { available: false, unavailableReason: "Nggak tersedia" };
+      if (expired) return { available: false, unavailableReason: "Sudah berakhir" };
+      if (stockZero && !isPreorder) return { available: false, unavailableReason: "Stok habis" };
+      return { available: true, unavailableReason: null };
+    };
 
     // Cari object `value` yang berisi `productSlug` atau `variations`
     const variationsCandidates = findAllJsonValuesByKey(rsc, "variations");
@@ -1306,23 +1318,27 @@ class RierBuxBot {
     if (variations) {
       variations = variations.map((v) => {
         const rawItems = v.items || v.productItems || [];
-        const norm = rawItems.map((it) => ({
-          id: it.id,
-          name: it.name,
-          variation: v.name || "Default",
-          imagePath: it.imagePath || null,
-          imageUrl: toUploadUrl(it.imagePath),
-          unitPrice: it.unitPrice ?? it.price ?? 0,
-          price: it.price ?? it.unitPrice ?? 0,
-          robuxPrice: it.robuxPrice ?? null,
-          minQuantity: it.minQuantity ?? 1,
-          maxQuantity: it.maxQuantity ?? null,
-          stock: it.stock ?? null,
-          handler: it.handler ?? null,
-          available: it.stock === null || it.stock === undefined ? true : it.stock > 0,
-          isPreorder: Boolean(it.isPreorder),
-          totalSold: it.totalSold ?? null,
-        }));
+        const norm = rawItems.map((it) => {
+          const av = evalItemAvail(it);
+          return {
+            id: it.id,
+            name: it.name,
+            variation: v.name || "Default",
+            imagePath: it.imagePath || null,
+            imageUrl: toUploadUrl(it.imagePath),
+            unitPrice: it.unitPrice ?? it.price ?? 0,
+            price: it.price ?? it.unitPrice ?? 0,
+            robuxPrice: it.robuxPrice ?? null,
+            minQuantity: it.minQuantity ?? 1,
+            maxQuantity: it.maxQuantity ?? null,
+            stock: it.stock ?? null,
+            handler: it.handler ?? null,
+            available: av.available,
+            unavailableReason: av.unavailableReason,
+            isPreorder: Boolean(it.isPreorder),
+            totalSold: it.totalSold ?? null,
+          };
+        });
         allItems.push(...norm);
         return { id: v.id, name: v.name || "Default", items: norm };
       });
@@ -1346,6 +1362,7 @@ class RierBuxBot {
         if (it.productVariation?.product?.name && productName === clean) {
           productName = it.productVariation.product.name;
         }
+        const av = evalItemAvail(it);
         allItems.push({
           id: it.id,
           name: derivedName,
@@ -1359,7 +1376,8 @@ class RierBuxBot {
           maxQuantity: it.maxQuantity ?? null,
           stock: it.stock ?? null,
           handler: it.handler ?? (clean === "robux-5-hari" ? "robux-5d" : clean),
-          available: it.stock === null || it.stock === undefined ? true : it.stock > 0,
+          available: av.available,
+          unavailableReason: av.unavailableReason,
           isPreorder: Boolean(it.isPreorder),
         });
       }
@@ -2766,11 +2784,29 @@ function extractOrderPublicId(str) {
 }
 
 // ─── Catalog Sync ────────────────────────────────────────────────────────────
+const _joinServerCache = { map: new Map(), at: 0 };
+
+function mapHandlerId(raw) {
+  const h = String(raw || "").trim().toLowerCase();
+  if (h === "robux-5-hari" || h === "robux-5d") return "robux-5d";
+  if (h === "robux-instan" || h === "robux-instant") return "robux-instant";
+  if (h === "robux-transfer") return "robux-transfer";
+  if (h === "private-server") return "private-server";
+  if (h === "gift-in-game" || h === "item-in-game" || h === "robux-manual") return "robux-manual";
+  return h;
+}
+
 async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers = true, includeLimiteds = true } = {}) {
   const [stock, storeProducts] = await Promise.all([
     bot.getStock().catch(() => null),
     bot.getStoreProductsList().catch(() => []),
   ]);
+
+  const stockByHandler = {};
+  if (stock?.manual?.handlerId) stockByHandler[stock.manual.handlerId] = stock.manual;
+  for (const h of stock?.handlerStocks || []) {
+    if (h?.handlerId) stockByHandler[h.handlerId] = h;
+  }
 
   let balance = null;
   try {
@@ -2783,9 +2819,13 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
   let allItems = [];
   let source = "rsc";
   const joinMap = new Map();
+  // Pakai cache join-server (TTL 6 jam) agar diff-check tiap 10 menit cuma ~2-3 detik!
+  if (Date.now() - _joinServerCache.at < 6 * 60 * 60_000) {
+    for (const [k, v] of _joinServerCache.map.entries()) joinMap.set(k, v);
+  }
 
-  // Fast path #1: jika akun punya Membership, /game-servers langsung kasih status join server semua game dalam 1 request!
-  if (bot.jar.size() > 0) {
+  // Fast path #1: jika akun punya Membership dan cache kosong, /game-servers langsung kasih status join server semua game dalam 1 request!
+  if (joinMap.size === 0 && bot.jar.size() > 0) {
     try {
       const gs = await bot.getGameServers();
       for (const s of gs.servers || []) {
@@ -2796,7 +2836,7 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
     } catch {}
   }
 
-  // Jika ada API Key resmi, kita dapet SELURUH item & harga dari /api/v1/products hanya dalam beberapa detik!
+  // Jika ada API Key resmi, kita dapet SELURUH item, harga, & status available 1:1 dari /api/v1/products hanya dalam ~2 detik!
   if (bot.apiKey) {
     try {
       allItems = await bot.getAllV1Products();
@@ -2841,14 +2881,31 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
       }
       if (process.stdout.isTTY) console.log("");
     }
+
+    // Pada mode RSC fallback, sinkronkan status handler real-time (/api/products/robux-stock)
+    for (const it of allItems) {
+      const h = stockByHandler[mapHandlerId(it.handler || it.deliveryMethod)];
+      if (!h) continue;
+      if (h.status === "unavailable" || h.status === "out") {
+        it.available = false;
+        it.unavailableReason = it.unavailableReason || (h.status === "out" ? "Stok habis" : "Nggak tersedia");
+      } else if (h.purchaseBlock) {
+        it.available = false;
+        it.unavailableReason = h.purchaseBlock.label || "Belum bisa order";
+      }
+    }
   }
 
-  // Tambahkan juga 60 Private Server populer & 71 Item Limiteds (tidak ada di /api/v1/products)
+  // Tambahkan juga 60 Private Server populer & 71+ Item Limiteds (tidak ada di /api/v1/products)
   if (includePrivateServers) {
     try {
       const psGames = await bot.getPopularPrivateServers();
+      const psH = stockByHandler["private-server"];
+      const psBlocked = Boolean(psH && (psH.status === "unavailable" || psH.status === "out" || psH.purchaseBlock));
       psGames.forEach((g) => {
         if (!g.productItemId) return;
+        const stockZero = g.stock !== null && g.stock !== undefined && Number(g.stock) <= 0;
+        const avail = g.enabled !== false && !stockZero && !psBlocked;
         allItems.push({
           id: g.productItemId,
           name: g.name,
@@ -2857,6 +2914,11 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
           price: g.unitPrice,
           robuxPrice: g.priceRobux,
           rootPlaceId: g.rootPlaceId,
+          stock: g.stock ?? null,
+          available: avail,
+          unavailableReason: avail
+            ? null
+            : psH?.purchaseBlock?.label || (g.enabled === false || psH?.status === "unavailable" ? "Nggak tersedia" : "Stok habis"),
           product: { slug: "private-server", name: "Private Server" },
           deliveryMethod: "private-server",
         });
@@ -2868,6 +2930,7 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
     try {
       const lim = await bot.getLimitedsList();
       (lim.items || []).forEach((it) => {
+        const avail = Boolean(it.available);
         allItems.push({
           id: it.slug,
           name: it.name,
@@ -2875,6 +2938,10 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
           unitPrice: it.unitPrice,
           price: it.unitPrice,
           assetId: it.assetId,
+          stock: it.readyStockCount > 0 ? it.readyStockCount : (it.isPreorder ? null : 0),
+          isPreorder: Boolean(it.isPreorder),
+          available: avail,
+          unavailableReason: avail ? null : "Stok habis",
           product: { slug: "limited", name: "Item Limiteds" },
           deliveryMethod: "roblox-limited",
         });
@@ -2895,7 +2962,7 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
     bySlug.get(slug).items.push(it);
   }
 
-  // Fast path #2: cek status Join Server vs Tanpa Join via RSC Flight (publik, batch 15 ~4 detik untuk semua game!)
+  // Fast path #2: cek status Join Server vs Tanpa Join via RSC Flight (publik, batch 15 ~4 detik untuk game yang belum di-cache)
   const missingJoinSlugs = [...bySlug.keys()].filter(
     (s) => !SPECIAL_PRODUCT_NAMES[s] && s !== "unknown" && !joinMap.has(s) && (bySlug.get(s).items || []).length > 0
   );
@@ -2913,11 +2980,17 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
       );
     }
   }
+  if (joinMap.size > 0) {
+    _joinServerCache.map = new Map(joinMap);
+    _joinServerCache.at = Date.now();
+  }
 
   for (const [slug, prod] of bySlug.entries()) {
     prod.name = cleanProductDisplayName(slug, prod.name);
     prod.needsJoinServer = SPECIAL_PRODUCT_NAMES[slug] ? null : (joinMap.has(slug) ? joinMap.get(slug) : null);
   }
+
+  const availableItemsCount = allItems.filter((it) => it.available !== false && (it.stock === null || it.stock === undefined || Number(it.stock) > 0 || it.isPreorder)).length;
 
   const catalog = {
     synced_at: new Date().toISOString(),
@@ -2927,6 +3000,8 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
     stock,
     total_products: bySlug.size,
     total_items: allItems.length,
+    available_items: availableItemsCount,
+    unavailable_items: allItems.length - availableItemsCount,
     products: [...bySlug.values()],
   };
 

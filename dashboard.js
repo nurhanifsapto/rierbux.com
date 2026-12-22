@@ -430,19 +430,27 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
         const body = await readJsonBody(req);
         if (!checkAuth(req, res, body.secret)) return;
         const { syncCatalog } = require("./rierbux.js");
-        const { uploadCatalogToSheet } = require("./webhook.js");
+        const { uploadCatalogToSheet, buildSheetCatalogRows } = require("./webhook.js");
         pushLog("info", "🔄 Menyinkronkan SEMUA katalog RierBux (165+ game, Robux, PS & Limiteds)...");
         const cat = await syncCatalog(bot, { fetchAllDetails: body.all !== false });
         cache.products = cat.products;
         cache.productsAt = Date.now();
+        const { rows: activeRows, skipped, fingerprint } = buildSheetCatalogRows(cat);
         let sheetRows = null;
         try {
           sheetRows = await uploadCatalogToSheet(cat);
+          if (workerState && sheetRows !== null) {
+            workerState.catalogRows = sheetRows;
+            workerState.catalogSkipped = skipped;
+            workerState.lastCatalogHash = fingerprint;
+            workerState.lastCatalogSyncAt = Date.now();
+            workerState.lastCatalogCheckAt = Date.now();
+          }
         } catch (err) {
           pushLog("warn", `⚠️ Upload katalog ke Google Sheet gagal: ${err.message}`);
         }
-        pushLog("ok", `✅ Sync selesai: ${cat.total_products} produk, ${cat.total_items} item (${cat.source})${sheetRows !== null ? ` → Sheet: ${sheetRows} baris` : ""}.`);
-        return sendJson(res, 200, { ok: true, total_products: cat.total_products, total_items: cat.total_items, sheet_rows: sheetRows, source: cat.source });
+        pushLog("ok", `✅ Sync selesai: ${cat.total_products} produk, ${activeRows.length} item aktif (${skipped} habis/nonaktif dilewati, ${cat.source})${sheetRows !== null ? ` → Sheet: ${sheetRows} baris` : ""}.`);
+        return sendJson(res, 200, { ok: true, total_products: cat.total_products, total_items: cat.total_items, active_items: activeRows.length, skipped_unavailable: skipped, sheet_rows: sheetRows, source: cat.source });
       }
 
       // ── Roblox Lookup & Game Pass Verification ──────────────────────────
@@ -1159,11 +1167,19 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
         const body = await readJsonBody(req);
         if (!checkAuth(req, res, body.secret)) return;
         const { syncCatalog } = require("./rierbux.js");
-        const { uploadCatalogToSheet } = require("./webhook.js");
+        const { uploadCatalogToSheet, buildSheetCatalogRows } = require("./webhook.js");
         const cat = await syncCatalog(bot, { fetchAllDetails: body.all !== false });
+        const { rows: activeRows, skipped, fingerprint } = buildSheetCatalogRows(cat);
         const sheetRows = await uploadCatalogToSheet(cat).catch(() => null);
-        pushLog("ok", `📦 [SYNC CATALOG] ${cat.total_products} produk, ${cat.total_items} item${sheetRows !== null ? ` → Sheet: ${sheetRows} baris` : ""}`);
-        return sendJson(res, 200, { ok: true, total_products: cat.total_products, total_items: cat.total_items, sheet_rows: sheetRows });
+        if (workerState && sheetRows !== null) {
+          workerState.catalogRows = sheetRows;
+          workerState.catalogSkipped = skipped;
+          workerState.lastCatalogHash = fingerprint;
+          workerState.lastCatalogSyncAt = Date.now();
+          workerState.lastCatalogCheckAt = Date.now();
+        }
+        pushLog("ok", `📦 [SYNC CATALOG] ${cat.total_products} produk, ${activeRows.length} aktif (${skipped} habis/nonaktif dilewati)${sheetRows !== null ? ` → Sheet: ${sheetRows} baris` : ""}`);
+        return sendJson(res, 200, { ok: true, total_products: cat.total_products, total_items: cat.total_items, active_items: activeRows.length, skipped_unavailable: skipped, sheet_rows: sheetRows });
       }
 
       if (req.method === "GET" && pathname === "/api/webhook/ping") {

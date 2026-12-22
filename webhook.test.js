@@ -94,6 +94,52 @@ const srv=http.createServer((req,res)=>{
   assert.strictEqual(sp5.itemId, 1570);
   console.log("✓ formatGerbangBrand & parseOrderSpec (brand bersih + legacy slug) lulus");
 
+  // 6) Filter stok habis / nonaktif 1:1 (blox-fruits__354 Venom stock=0 tidak boleh masuk Katalog Sheet!)
+  //    kecuali penutupan jam malam ("Toko lagi tutup") agar 2000+ item tidak kosong tiap malam.
+  assert.strictEqual(w.isCatalogItemOrderable({ id: 354, stock: 0, available: false, unavailableReason: "Stok habis" }), false);
+  assert.strictEqual(w.isCatalogItemOrderable({ id: 3431, stock: null, available: false, unavailableReason: "Nggak tersedia" }), false);
+  assert.strictEqual(w.isCatalogItemOrderable({ id: 2611, stock: null, available: false, unavailableReason: "Belum bisa order" }), false);
+  assert.strictEqual(w.isCatalogItemOrderable({ id: 100, stock: 0, available: true }), false);
+  assert.strictEqual(w.isCatalogItemOrderable({ id: 101, stock: 0, available: true, isPreorder: true }), true);
+  assert.strictEqual(w.isCatalogItemOrderable({ id: 102, stock: null, available: false, unavailableReason: "Toko lagi tutup" }), true);
+  assert.strictEqual(w.isCatalogItemOrderable({ id: 103, stock: 0, available: false, unavailableReason: "Toko lagi tutup" }), false);
+  assert.strictEqual(w.isCatalogItemOrderable({ id: 356, stock: null, available: true }), true);
+  assert.strictEqual(w.isCatalogItemOrderable({ id: 356, stock: null, available: true }, { isActive: false }), false);
+
+  const built1 = w.buildSheetCatalogRows({
+    products: [
+      {
+        slug: "blox-fruits",
+        name: "Blox Fruits",
+        needsJoinServer: false,
+        items: [
+          { id: 354, name: "Venom", variation: "Permanent Fruits", price: 242550, stock: 0, available: false, unavailableReason: "Stok habis" },
+          { id: 356, name: "Gas", variation: "Permanent Fruits", price: 247500, stock: null, available: true },
+        ],
+      },
+    ],
+  });
+  assert.strictEqual(built1.rows.length, 1, "hanya Gas yang aktif");
+  assert.strictEqual(built1.skipped, 1, "Venom harus dilewati");
+  assert.strictEqual(built1.rows[0].item_code, "blox-fruits__356");
+
+  const built2 = w.buildSheetCatalogRows({
+    products: [
+      {
+        slug: "blox-fruits",
+        name: "Blox Fruits",
+        needsJoinServer: false,
+        items: [
+          { id: 354, name: "Venom", variation: "Permanent Fruits", price: 242550, stock: 5, available: true },
+          { id: 356, name: "Gas", variation: "Permanent Fruits", price: 247500, stock: null, available: true },
+        ],
+      },
+    ],
+  });
+  assert.strictEqual(built2.rows.length, 2, "begitu Venom restock harus otomatis masuk lagi");
+  assert.notStrictEqual(built1.fingerprint, built2.fingerprint, "fingerprint wajib berubah saat stok/harga berubah");
+  console.log("✓ filter 1:1 stok habis/nonaktif & fingerprint diff-sync lulus");
+
   fs.rmSync(dir,{recursive:true,force:true});
   console.log("\nSEMUA UJI LULUS");
 })().catch(e=>{ console.error("GAGAL:",e.message); process.exit(1); });
