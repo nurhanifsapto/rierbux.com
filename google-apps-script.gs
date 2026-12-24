@@ -309,8 +309,13 @@ function doPost(e) {
     if (String(data.secret || "") !== SECRET) return jawab_({ ok: false, error: "secret salah" });
 
     const action = String(data.action || (data.trx_id || data.t_id ? "result" : "")).toLowerCase();
-    const hasSaldoWrite = action === "pending" && data.saldo !== undefined && data.saldo !== null && String(data.saldo).trim() !== "";
-    const needsWriteLock = hasSaldoWrite || ["order", "claim", "result", "ack", "catalog"].indexOf(action) !== -1;
+    const hasPendingMetaWrite =
+      action === "pending" &&
+      ((data.saldo !== undefined && data.saldo !== null && String(data.saldo).trim() !== "") ||
+        Boolean(data.stock_summary) ||
+        Boolean(data.store_hours) ||
+        Boolean(data.store_hours_json));
+    const needsWriteLock = hasPendingMetaWrite || ["order", "claim", "result", "ack", "catalog"].indexOf(action) !== -1;
     if (needsWriteLock) {
       lock = LockService.getScriptLock();
       lock.waitLock(20000);
@@ -350,6 +355,12 @@ function doPost(e) {
         }
         if (data.stock_summary) {
           setMeta_("stock", String(data.stock_summary));
+        }
+        if (data.store_hours) {
+          setMeta_("store_hours", String(data.store_hours));
+        }
+        if (data.store_hours_json) {
+          setMeta_("store_hours_json", typeof data.store_hours_json === "string" ? data.store_hours_json : JSON.stringify(data.store_hours_json));
         }
         const out = bacaSemuaBaris_(sheet, k).filter((b) => b.ref && b.status === "PENDING");
         return jawab_({ ok: true, data: out });
@@ -446,11 +457,20 @@ function doPost(e) {
       case "meta": {
         const saldo = getMeta_("saldo");
         const stock = getMeta_("stock");
+        const storeHours = getMeta_("store_hours");
+        const storeHoursJson = getMeta_("store_hours_json");
+        let storeHoursDetail = null;
+        if (storeHoursJson.nilai) {
+          try { storeHoursDetail = JSON.parse(storeHoursJson.nilai); } catch (eJson) {}
+        }
         return jawab_({
           ok: true,
           saldo: saldo.nilai,
           saldo_updated_at: saldo.diperbarui,
           stock: stock.nilai,
+          store_hours: storeHours.nilai,
+          store_hours_updated_at: storeHours.diperbarui,
+          store_hours_detail: storeHoursDetail,
           catalog_rows: Number(getMeta_("katalog_jumlah").nilai || 0),
           version: VERSION,
         });

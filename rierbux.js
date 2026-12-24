@@ -196,6 +196,225 @@ function fmtWIB(input = new Date()) {
   return `${get("day")}-${get("month")}-${get("year")} ${get("hour")}:${get("minute")}:${get("second")} WIB`;
 }
 
+function fmtWibParts(input = new Date()) {
+  if (input === null || input === undefined) return null;
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Jakarta",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(d);
+  const get = (t) => parts.find((p) => p.type === t)?.value || "00";
+  const monthShort = new Intl.DateTimeFormat("id-ID", {
+    timeZone: "Asia/Jakarta",
+    day: "numeric",
+    month: "short",
+  }).format(d);
+  return {
+    day: get("day"),
+    month: get("month"),
+    year: get("year"),
+    hour: get("hour"),
+    minute: get("minute"),
+    dayKey: `${get("year")}-${get("month")}-${get("day")}`,
+    clock: `${get("hour")}:${get("minute")} WIB`,
+    dateTime: `${get("day")}-${get("month")}-${get("year")} ${get("hour")}:${get("minute")} WIB`,
+    shortDate: monthShort,
+    iso: d.toISOString(),
+  };
+}
+
+function fmtWibClock(input) {
+  return fmtWibParts(input)?.clock || null;
+}
+
+const HANDLER_DISPLAY_NAMES = {
+  "robux-manual": "Robux Manual",
+  "robux-5d": "Robux 5 Hari",
+  "robux-instant": "Robux Instan",
+  "robux-transfer": "Robux Transfer",
+  "private-server": "Private Server",
+};
+
+function isValidClock24(s) {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(String(s || "").trim());
+}
+
+/**
+ * Parse jadwal operasional harian (open & close WIB) dari halaman /contact RierBux.
+ * Mendukung prop RSC terstruktur (`{"close":"21:00","open":"12:00"}` maupun versi escaped `\"`)
+ * serta fallback teks `12:00–21:00 WIB`.
+ */
+function parseContactSchedule(raw) {
+  const txt = String(raw || "");
+  if (!txt) return null;
+
+  const patterns = [
+    /\\?"open\\?"\s*:\s*\\?"([0-2]\d:[0-5]\d)\\?"\s*,\s*\\?"close\\?"\s*:\s*\\?"([0-2]\d:[0-5]\d)\\?"/,
+    /\\?"close\\?"\s*:\s*\\?"([0-2]\d:[0-5]\d)\\?"\s*,\s*\\?"open\\?"\s*:\s*\\?"([0-2]\d:[0-5]\d)\\?"/,
+    /\b([0-2]\d:[0-5]\d)\s*[–—-]\s*([0-2]\d:[0-5]\d)\s*WIB\b/i,
+  ];
+
+  for (let i = 0; i < patterns.length; i++) {
+    const m = txt.match(patterns[i]);
+    if (!m) continue;
+    const open = i === 1 ? m[2] : m[1];
+    const close = i === 1 ? m[1] : m[2];
+    if (isValidClock24(open) && isValidClock24(close)) {
+      return {
+        open,
+        close,
+        label: `${open}–${close} WIB`,
+        source: i < 2 ? "contact_rsc" : "contact_text",
+      };
+    }
+  }
+  return null;
+}
+
+function formatPurchaseBlock(block, nowMs = Date.now()) {
+  if (!block || typeof block !== "object") return null;
+  const opensAtMs = typeof block.opensAtMs === "number" && Number.isFinite(block.opensAtMs) ? block.opensAtMs : null;
+  const p = opensAtMs !== null ? fmtWibParts(opensAtMs) : null;
+  const nowP = fmtWibParts(nowMs);
+  const reason = block.reason || null;
+  let displayLabel = block.label || block.shortLabel || "Dijeda";
+  let shortLabel = block.shortLabel || displayLabel;
+
+  if (p) {
+    const sameDay = reason === "schedule" || (nowP && p.dayKey === nowP.dayKey);
+    displayLabel = sameDay ? `Buka ${p.clock}` : `Buka ${p.shortDate} ${p.clock}`;
+    shortLabel = sameDay ? `Buka ${p.clock}` : `Buka ${p.shortDate}`;
+  }
+
+  return {
+    reason,
+    label: block.label || displayLabel,
+    shortLabel,
+    displayLabel,
+    opensAtMs,
+    opensAtIso: p?.iso || null,
+    opensAtWib: p?.dateTime || null,
+    opensAtTimeWib: p?.clock || null,
+  };
+}
+
+/**
+ * Gabungkan data publik `/api/store/status`, jadwal `/contact`, dan `purchaseBlock` dari `/api/products/robux-stock`
+ * menjadi ringkasan jam buka & status operasional RierBux yang siap dipakai SDK, API, UI, CLI, dan Sheet Meta.
+ */
+function buildStoreHoursSummary({ status = null, schedule = null, stock = null, nowMs = Date.now() } = {}) {
+  const storeOpen = status ? status.storeOpen !== false : null;
+  const rawAdmin = status?.admin && typeof status.admin === "object" ? status.admin : null;
+  const adminOnline = rawAdmin ? Boolean(rawAdmin.online) : null;
+  const rawOpensAtMs =
+    rawAdmin && typeof rawAdmin.opensAtMs === "number" && Number.isFinite(rawAdmin.opensAtMs)
+      ? rawAdmin.opensAtMs
+      : null;
+  const opensParts = rawOpensAtMs !== null ? fmtWibParts(rawOpensAtMs) : null;
+
+  let kind = "unknown";
+  let adminLabel = "Status admin belum diketahui";
+  let adminShortLabel = "Unknown";
+  let statusLabel = "Status toko belum diketahui";
+  let shortLabel = "Status Unknown";
+
+  if (storeOpen === false) {
+    kind = "closed";
+    adminLabel = opensParts ? `Toko tutup · buka ${opensParts.clock}` : "Toko sedang tutup";
+    adminShortLabel = opensParts ? `Tutup · buka ${opensParts.clock}` : "Toko Tutup";
+    statusLabel = opensParts ? `Toko Tutup · Buka ${opensParts.clock}` : "Toko Tutup";
+    shortLabel = opensParts ? `Toko Tutup · ${opensParts.clock}` : "Toko Tutup";
+  } else if (storeOpen === true) {
+    if (adminOnline === true) {
+      kind = "live";
+      adminLabel = "Admin Online";
+      adminShortLabel = "Online";
+      statusLabel = "Toko Buka · Admin Online";
+      shortLabel = "Buka · Admin Online";
+    } else if (adminOnline === false) {
+      kind = "admin-offline";
+      if (opensParts) {
+        adminLabel = `Admin online jam ${opensParts.clock}`;
+        adminShortLabel = `Offline · aktif lagi ${opensParts.clock}`;
+        statusLabel = `Toko Buka · Admin online jam ${opensParts.clock}`;
+        shortLabel = `Admin Offline · Buka ${opensParts.clock}`;
+      } else {
+        adminLabel = "Admin lagi offline";
+        adminShortLabel = "Offline";
+        statusLabel = "Toko Buka · Admin lagi offline";
+        shortLabel = "Admin Offline";
+      }
+    } else {
+      kind = "live";
+      adminLabel = "Toko Buka";
+      adminShortLabel = "Buka";
+      statusLabel = "Toko Buka";
+      shortLabel = "Toko Buka";
+    }
+  }
+
+  const rawHandlers = [];
+  if (stock?.manual) rawHandlers.push(stock.manual);
+  if (Array.isArray(stock?.handlerStocks)) rawHandlers.push(...stock.handlerStocks);
+
+  const seenHandlers = new Set();
+  const handlers = [];
+  for (const h of rawHandlers) {
+    if (!h || !h.handlerId || seenHandlers.has(h.handlerId)) continue;
+    seenHandlers.add(h.handlerId);
+    const pb = formatPurchaseBlock(h.purchaseBlock, nowMs);
+    const total = h.total !== undefined ? h.total : (h.stock !== undefined ? h.stock : null);
+    handlers.push({
+      handlerId: h.handlerId,
+      label: HANDLER_DISPLAY_NAMES[h.handlerId] || h.handlerId,
+      status: h.status || "unknown",
+      total,
+      blocked: Boolean(pb),
+      purchaseBlock: pb,
+      blockLabel: pb?.displayLabel || null,
+    });
+  }
+  const blockedHandlers = handlers.filter((h) => h.blocked);
+
+  const metaParts = [shortLabel];
+  if (schedule?.label) metaParts.push(`Jam ${schedule.label}`);
+  if (blockedHandlers.length) {
+    metaParts.push(`Jeda: ${blockedHandlers.map((h) => `${h.label} (${h.blockLabel})`).join(", ")}`);
+  }
+
+  return {
+    fetchedAt: new Date(nowMs).toISOString(),
+    fetchedAtWib: fmtWIB(nowMs),
+    timezone: "Asia/Jakarta",
+    schedule: schedule
+      ? { open: schedule.open, close: schedule.close, label: schedule.label, source: schedule.source || "contact" }
+      : null,
+    storeOpen,
+    kind,
+    admin: {
+      online: adminOnline,
+      opensAtMs: rawOpensAtMs,
+      opensAtIso: opensParts?.iso || null,
+      opensAtWib: opensParts?.dateTime || null,
+      opensAtTimeWib: opensParts?.clock || null,
+      label: adminLabel,
+      shortLabel: adminShortLabel,
+    },
+    statusLabel,
+    shortLabel,
+    metaSummary: metaParts.join(" | "),
+    notice: status?.notice || null,
+    handlers,
+    blockedHandlers,
+  };
+}
+
 function saveTransactionLog(entry) {
   let logs = [];
   if (fs.existsSync(TRANSACTIONS_PATH)) {
@@ -518,6 +737,7 @@ class RierBuxBot {
     this.session = null;
     this.jar = new CookieJar();
     this.actionIds = { ...DEFAULT_ACTION_IDS };
+    this._scheduleCache = { data: null, at: 0 };
 
     this.loadActionCache();
     this.loadSession();
@@ -1176,6 +1396,43 @@ class RierBuxBot {
       return { kind: "store-closed", message: "Toko RierBux sedang tutup sementara.", link: null };
     }
     return null;
+  }
+
+  /** Ambil jadwal operasional harian (open/close WIB) dari halaman publik /contact (cache 60 menit). */
+  async getOperatingSchedule({ force = false } = {}) {
+    const ttlMs = 60 * 60_000;
+    if (!force && this._scheduleCache?.data && Date.now() - this._scheduleCache.at < ttlMs) {
+      return this._scheduleCache.data;
+    }
+    try {
+      const res = await fetch(`${this.baseUrl}/contact`, {
+        method: "GET",
+        headers: this.baseHeaders({ accept: "text/html,application/xhtml+xml" }),
+        redirect: "follow",
+      });
+      if (res.ok) {
+        const html = await res.text();
+        const parsed = parseContactSchedule(html);
+        if (parsed) {
+          this._scheduleCache = { data: parsed, at: Date.now() };
+          return parsed;
+        }
+      }
+    } catch {}
+    return this._scheduleCache?.data || null;
+  }
+
+  /**
+   * Ambil jam buka, status toko, status admin (Online/Offline + opensAtMs), dan purchaseBlock per layanan.
+   * 100% publik tanpa perlu login. Bisa menerima `status`/`stock` yang sudah diambil sebelumnya agar hemat request.
+   */
+  async getStoreHours({ force = false, status = null, stock = null } = {}) {
+    const [st, schedule, stk] = await Promise.all([
+      status ? Promise.resolve(status) : this.getStoreStatus().catch(() => null),
+      this.getOperatingSchedule({ force }).catch(() => null),
+      stock ? Promise.resolve(stock) : this.getStock().catch(() => null),
+    ]);
+    return buildStoreHoursSummary({ status: st, schedule, stock: stk });
   }
 
   async getV1Products({ page = 1, limit = 100, deliveryMethod, product, search, available } = {}) {
@@ -3777,6 +4034,39 @@ async function runCli() {
         break;
       }
 
+      case "hours":
+      case "store-hours":
+      case "jam-buka": {
+        const h = await bot.getStoreHours({ force: Boolean(flags.fresh) });
+        if (flags.json) {
+          console.log(JSON.stringify(h, null, 2));
+        } else {
+          console.log("═══════════════════════════════════════════════════════════");
+          console.log("  🕒 JAM BUKA & STATUS OPERASIONAL RIERBUX.COM");
+          console.log("═══════════════════════════════════════════════════════════");
+          console.log(`  Status Toko   : ${h.storeOpen === false ? "🔴 TUTUP" : h.storeOpen === true ? "🟢 BUKA" : "⚪ Tidak diketahui"}`);
+          console.log(`  Status Admin  : ${h.admin.online === true ? "🟢 Online" : h.admin.online === false ? `🟡 ${h.admin.shortLabel}` : "⚪ -"}`);
+          console.log(`  Jadwal Harian : ${h.schedule?.label || "-"}`);
+          if (h.admin.opensAtWib) {
+            console.log(`  Admin Aktif   : ${h.admin.opensAtWib}`);
+          }
+          if (h.notice?.message) {
+            console.log(`  Pengumuman    : ${h.notice.message}${h.notice.link ? ` (${h.notice.link})` : ""}`);
+          }
+          if (h.blockedHandlers.length) {
+            console.log("  Layanan Dijeda:");
+            for (const bh of h.blockedHandlers) {
+              console.log(`    • ${bh.label.padEnd(16)} : ${bh.blockLabel}${bh.purchaseBlock?.reason ? ` [${bh.purchaseBlock.reason}]` : ""}`);
+            }
+          } else {
+            console.log("  Layanan Dijeda: Tidak ada (semua handler aktif sesuai stok)");
+          }
+          console.log(`  Dicek pada    : ${h.fetchedAtWib}`);
+          console.log("═══════════════════════════════════════════════════════════");
+        }
+        break;
+      }
+
       case "list":
       case "products": {
         if (bot.apiKey && (flags.method || flags.v1)) {
@@ -4215,6 +4505,7 @@ Perintah:
   node rierbux.js whoami                                               Cek status sesi & API key aktif
   node rierbux.js balance [--tx [limit]] [--pm]                        Cek saldo RierCoins, mutasi & metode bayar
   node rierbux.js stock [--json]                                       Cek stok real-time semua handler
+  node rierbux.js hours [--json]                                       Cek jam buka, status toko & jadwal admin WIB
   node rierbux.js list [--search <q>] [--limit 50] [--method <m>]      Daftar 162+ produk RierBux
   node rierbux.js items <slug|robux-5-hari|robux-instan|robux-transfer> Daftar variasi, item ID & harga
   node rierbux.js sync [--all]                                         Sync katalog lengkap ke products.json
@@ -4246,6 +4537,10 @@ module.exports = {
   syncCatalog,
   cleanProductDisplayName,
   detectNeedsJoinServerFromRsc,
+  parseContactSchedule,
+  buildStoreHoursSummary,
+  formatPurchaseBlock,
+  fmtWibClock,
   fmtRp,
   fmtNum,
   fmtWIB,

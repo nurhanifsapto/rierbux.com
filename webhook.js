@@ -462,6 +462,8 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
     lastPollAt: null,
     lastSaldo: null,
     lastStockStr: null,
+    lastStoreHoursStr: null,
+    lastStoreHoursJson: null,
     catalogRows: 0,
     catalogSkipped: 0,
     lastCatalogSyncAt: 0,
@@ -471,6 +473,7 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
     lastMetaRefreshAt: 0,
     lastSentSaldo: null,
     lastSentStockStr: null,
+    lastSentStoreHoursStr: null,
     lastMetaPushAt: 0,
     // ref -> { order, sejak }: klaim yang jawabannya tidak pernah sampai. Hanya di memori, dan itu
     // disengaja — isinya cuma order yang PASTI belum dibeli (buyProduct belum pernah jalan), jadi
@@ -527,13 +530,14 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
   while (workerState.running) {
     let pollHadError = false;
     try {
-      // Refresh saldo & stok berkala tiap 30 detik (bukan tiap 5 detik!)
+      // Refresh saldo, stok & jam buka berkala tiap 30 detik (bukan tiap 5 detik!)
       if (Date.now() - workerState.lastMetaRefreshAt >= 30_000) {
         workerState.lastMetaRefreshAt = Date.now();
         try {
-          const [bal, st] = await Promise.all([
+          const [bal, st, storeSt] = await Promise.all([
             bot.getBalance().catch(() => null),
             bot.getStock().catch(() => null),
+            bot.getStoreStatus().catch(() => null),
           ]);
           if (bal && bal.riercoins !== null && bal.riercoins !== undefined) {
             workerState.lastSaldo = String(bal.riercoins);
@@ -542,6 +546,27 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
             const manVal = st.manual.total !== undefined ? st.manual.total : st.manual.stock;
             if (manVal !== null && manVal !== undefined) {
               workerState.lastStockStr = `manual=${manVal}`;
+            }
+          }
+          if (typeof bot.getStoreHours === "function") {
+            const hrs = await bot.getStoreHours({ status: storeSt, stock: st }).catch(() => null);
+            if (hrs?.metaSummary) {
+              workerState.lastStoreHoursStr = hrs.metaSummary;
+              workerState.lastStoreHoursJson = JSON.stringify({
+                storeOpen: hrs.storeOpen,
+                kind: hrs.kind,
+                schedule: hrs.schedule,
+                adminOnline: hrs.admin?.online ?? null,
+                opensAtMs: hrs.admin?.opensAtMs ?? null,
+                opensAtWib: hrs.admin?.opensAtWib ?? null,
+                statusLabel: hrs.statusLabel,
+                blockedHandlers: (hrs.blockedHandlers || []).map((b) => ({
+                  handlerId: b.handlerId,
+                  label: b.label,
+                  blockLabel: b.blockLabel,
+                  opensAtMs: b.purchaseBlock?.opensAtMs ?? null,
+                })),
+              });
             }
           }
         } catch {}
@@ -582,21 +607,25 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
         await kurasHasilTertunda();
       } catch {}
       workerState.hasilTertunda = bacaHasilTertunda().length;
-      // Kirim saldo/stock ke Sheet HANYA saat berubah (atau maks tiap 5 menit) agar 99% poll read-only tanpa ScriptLock!
+      // Kirim saldo/stock/jam buka ke Sheet HANYA saat berubah (atau maks tiap 5 menit) agar 99% poll read-only tanpa ScriptLock!
       const metaChanged =
         (workerState.lastSaldo && workerState.lastSaldo !== workerState.lastSentSaldo) ||
         (workerState.lastStockStr && workerState.lastStockStr !== workerState.lastSentStockStr) ||
+        (workerState.lastStoreHoursStr && workerState.lastStoreHoursStr !== workerState.lastSentStoreHoursStr) ||
         (Date.now() - workerState.lastMetaPushAt >= 5 * 60_000);
       const pendingPayload = metaChanged
         ? {
             ...(workerState.lastSaldo ? { saldo: workerState.lastSaldo } : {}),
             ...(workerState.lastStockStr ? { stock_summary: workerState.lastStockStr } : {}),
+            ...(workerState.lastStoreHoursStr ? { store_hours: workerState.lastStoreHoursStr } : {}),
+            ...(workerState.lastStoreHoursJson ? { store_hours_json: workerState.lastStoreHoursJson } : {}),
           }
         : {};
       const pendingRes = await callSheetBridge("pending", pendingPayload);
       if (metaChanged) {
         workerState.lastSentSaldo = workerState.lastSaldo;
         workerState.lastSentStockStr = workerState.lastStockStr;
+        workerState.lastSentStoreHoursStr = workerState.lastStoreHoursStr;
         workerState.lastMetaPushAt = Date.now();
       }
       const orders = Array.isArray(pendingRes.data) ? pendingRes.data : [];

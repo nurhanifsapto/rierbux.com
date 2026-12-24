@@ -140,6 +140,53 @@ const srv=http.createServer((req,res)=>{
   assert.notStrictEqual(built1.fingerprint, built2.fingerprint, "fingerprint wajib berubah saat stok/harga berubah");
   console.log("✓ filter 1:1 stok habis/nonaktif & fingerprint diff-sync lulus");
 
+  // 7) Jam buka & status operasional (parseContactSchedule + buildStoreHoursSummary)
+  const rb = require("./rierbux.js");
+  const sch1 = rb.parseContactSchedule('...{\\"close\\":\\"21:00\\",\\"open\\":\\"12:00\\"}...');
+  assert.deepStrictEqual({ open: sch1.open, close: sch1.close, label: sch1.label }, { open: "12:00", close: "21:00", label: "12:00–21:00 WIB" });
+  const sch2 = rb.parseContactSchedule('{"open":"09:30","close":"22:30"}');
+  assert.strictEqual(sch2.label, "09:30–22:30 WIB");
+  const sch3 = rb.parseContactSchedule('Jam operasional harian: 12:00–21:00 WIB');
+  assert.strictEqual(sch3.label, "12:00–21:00 WIB");
+  assert.strictEqual(rb.parseContactSchedule('{"open":"99:99","close":"25:00"}'), null);
+
+  const sumOffline = rb.buildStoreHoursSummary({
+    status: { storeOpen: true, admin: { online: false, opensAtMs: 1798174800000 }, notice: { kind: "update", message: "Test" } },
+    schedule: sch1,
+    stock: {
+      manual: { handlerId: "robux-manual", total: 1000, status: "ready", purchaseBlock: null },
+      handlerStocks: [
+        { handlerId: "robux-5d", total: 0, status: "unavailable", purchaseBlock: { reason: "schedule", opensAtMs: 1798174800000 } },
+        { handlerId: "robux-transfer", total: 500, status: "ready", purchaseBlock: { reason: "paused", label: "Sedang istirahat", shortLabel: "Istirahat", opensAtMs: null } },
+      ],
+    },
+    nowMs: 1798121280000,
+  });
+  assert.strictEqual(sumOffline.kind, "admin-offline");
+  assert.strictEqual(sumOffline.admin.opensAtTimeWib, "12:00 WIB");
+  assert.strictEqual(sumOffline.shortLabel, "Admin Offline · Buka 12:00 WIB");
+  assert.strictEqual(sumOffline.blockedHandlers.length, 2);
+  assert.strictEqual(sumOffline.blockedHandlers[0].blockLabel, "Buka 12:00 WIB");
+  assert.strictEqual(sumOffline.blockedHandlers[1].blockLabel, "Sedang istirahat");
+  assert.ok(sumOffline.metaSummary.includes("12:00–21:00 WIB"), "metaSummary harus memuat jadwal harian");
+
+  const sumLive = rb.buildStoreHoursSummary({
+    status: { storeOpen: true, admin: { online: true, opensAtMs: null } },
+    schedule: sch1,
+    stock: null,
+  });
+  assert.strictEqual(sumLive.kind, "live");
+  assert.strictEqual(sumLive.shortLabel, "Buka · Admin Online");
+
+  const sumClosed = rb.buildStoreHoursSummary({
+    status: { storeOpen: false, admin: { online: false, opensAtMs: null } },
+    schedule: sch1,
+    stock: null,
+  });
+  assert.strictEqual(sumClosed.kind, "closed");
+  assert.strictEqual(sumClosed.shortLabel, "Toko Tutup");
+  console.log("✓ parseContactSchedule & buildStoreHoursSummary (live/offline/closed/purchaseBlock) lulus");
+
   fs.rmSync(dir,{recursive:true,force:true});
   console.log("\nSEMUA UJI LULUS");
 })().catch(e=>{ console.error("GAGAL:",e.message); process.exit(1); });

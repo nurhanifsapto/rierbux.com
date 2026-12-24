@@ -40,6 +40,8 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
     productsAt: 0,
     stock: null,
     stockAt: 0,
+    storeHours: null,
+    storeHoursAt: 0,
     paymentMethods: null,
   };
 
@@ -175,6 +177,12 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
           : storeStatus?.storeOpen === false
             ? { kind: "store-closed", message: "Toko RierBux sedang tutup sementara.", link: null }
             : null;
+        let storeHours = null;
+        try {
+          storeHours = await bot.getStoreHours({ force: fresh, status: storeStatus, stock });
+          cache.storeHours = storeHours;
+          cache.storeHoursAt = Date.now();
+        } catch {}
 
         return sendJson(res, 200, {
           ok: true,
@@ -189,6 +197,7 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
           cartCount,
           chatUnread,
           storeStatus,
+          storeHours,
           storeNotice,
           stock,
           productsCount: cache.products ? cache.products.length : 165,
@@ -772,9 +781,23 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
       }
 
       if (req.method === "GET" && (pathname === "/api/store-notice" || pathname === "/api/store-status")) {
-        if (!checkAuth(req, res)) return;
+        if (!checkAuth(req, res, u.searchParams.get("secret") || "")) return;
+        const fresh = u.searchParams.get("fresh") === "1";
         const status = await bot.getStoreStatus();
-        return sendJson(res, 200, { ok: true, status, notice: status?.notice || null });
+        const hours = await bot.getStoreHours({ force: fresh, status, stock: cache.stock }).catch(() => null);
+        return sendJson(res, 200, { ok: true, status, notice: status?.notice || null, hours });
+      }
+
+      if (req.method === "GET" && pathname === "/api/store-hours") {
+        if (!checkAuth(req, res, u.searchParams.get("secret") || "")) return;
+        const fresh = u.searchParams.get("fresh") === "1";
+        let hours = cache.storeHours;
+        if (fresh || !hours || Date.now() - cache.storeHoursAt > 15_000) {
+          hours = await bot.getStoreHours({ force: fresh });
+          cache.storeHours = hours;
+          cache.storeHoursAt = Date.now();
+        }
+        return sendJson(res, 200, { ok: true, ...hours });
       }
 
       if (req.method === "GET" && pathname === "/api/game-servers") {

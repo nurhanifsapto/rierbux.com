@@ -549,6 +549,20 @@ function buildDashboardHtml({ requireSecret = false } = {}) {
     font-size: 12.5px; font-weight: 500;
   }
 
+  /* Store Operating Hours Pill Strip */
+  .hours-chip {
+    display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    margin-top: 8px; padding: 6px 12px; border-radius: var(--radius-pill);
+    background: var(--bg-surface); border: 1px solid var(--border-ctrl);
+    font-size: 12px; color: var(--text-secondary); box-shadow: var(--shadow-card);
+  }
+  .hours-chip .h-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; background: var(--text-muted); }
+  .hours-chip.live .h-dot { background: var(--ok); }
+  .hours-chip.admin-offline .h-dot { background: var(--badge-amber); }
+  .hours-chip.closed .h-dot { background: var(--viz-red); }
+  .hours-chip .h-sep { color: var(--border-ctrl); }
+  .hours-chip strong { color: var(--text-primary); font-weight: 600; }
+
   /* Modals */
   .backdrop {
     position: fixed; inset: 0; background: rgba(17, 19, 18, 0.36);
@@ -797,6 +811,13 @@ function buildDashboardHtml({ requireSecret = false } = {}) {
       <div>
         <h1 class="page-title">Sales &amp; Console Overview</h1>
         <p class="page-sub">Ringkasan saldo RierCoins, performa pesanan, dan kesehatan stok real-time.</p>
+        <div id="storeHoursChip" class="hours-chip hidden" title="Status operasional &amp; jam buka RierBux (WIB)">
+          <span class="h-dot"></span>
+          <strong id="shStatusText">Memuat jam buka...</strong>
+          <span class="h-sep">·</span>
+          <span id="shScheduleText" class="tnum">-</span>
+          <span id="shBlockTag" class="pill warn hidden"></span>
+        </div>
       </div>
       <div class="toolbar">
         <button class="btn-pill" onclick="loadOverview(true)">Refresh</button>
@@ -1285,6 +1306,7 @@ function buildDashboardHtml({ requireSecret = false } = {}) {
         <p class="page-sub">Monitoring stok handler real-time dan sinkronisasi katalog ke products.json &amp; Google Sheet.</p>
       </div>
       <div class="toolbar">
+        <span id="stockHoursPill" class="pill neutral hidden">Jam Buka: -</span>
         <button class="btn-pill" onclick="loadStatus(true)">Cek Stok</button>
         <button class="btn-cta" onclick="syncNow()">
           <span class="cta-icon"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg></span>
@@ -1379,6 +1401,7 @@ function buildDashboardHtml({ requireSecret = false } = {}) {
         <p class="muted" style="margin-bottom:12px;">Protokol 100% kompatibel dengan GerbangAPI ↔ IDV.CO.ID (<code>google-apps-script.gs</code>).</p>
         <div class="summary-box" style="margin-top:0;">
           <div class="sum-row"><span class="muted">Direct Order</span><code>POST /webhook/order</code></div>
+          <div class="sum-row"><span class="muted">Jam Buka &amp; Status</span><code>GET /api/store-hours</code></div>
           <div class="sum-row"><span class="muted">Remote Session</span><code>POST /session</code></div>
           <div class="sum-row"><span class="muted">Sync Katalog</span><code>POST /sync-catalog</code></div>
           <div class="sum-row"><span class="muted">Health Check</span><code>GET /health</code></div>
@@ -1936,6 +1959,29 @@ async function loadStatus(fresh = false) {
         snBar.classList.add("hidden");
       }
     }
+    const sh = d.storeHours;
+    const shChip = document.getElementById("storeHoursChip");
+    if (shChip && sh) {
+      shChip.className = "hours-chip " + (sh.kind || "unknown");
+      document.getElementById("shStatusText").textContent = sh.shortLabel || sh.statusLabel || "-";
+      const schedTxt = sh.schedule?.label ? ("Jam Operasional " + sh.schedule.label) : "Jadwal WIB";
+      document.getElementById("shScheduleText").textContent = schedTxt;
+      const bTag = document.getElementById("shBlockTag");
+      if (bTag) {
+        if (Array.isArray(sh.blockedHandlers) && sh.blockedHandlers.length) {
+          bTag.textContent = "Jeda: " + sh.blockedHandlers.map(b => b.label + " (" + (b.blockLabel || "Dijeda") + ")").join(", ");
+          bTag.classList.remove("hidden");
+        } else {
+          bTag.classList.add("hidden");
+        }
+      }
+      const stockPill = document.getElementById("stockHoursPill");
+      if (stockPill) {
+        const cls = sh.kind === "live" ? "ok" : (sh.kind === "closed" ? "neg" : (sh.kind === "admin-offline" ? "warn" : "neutral"));
+        stockPill.className = "pill " + cls;
+        stockPill.textContent = (sh.shortLabel || "-") + (sh.schedule?.label ? (" · " + sh.schedule.label) : "");
+      }
+    }
     document.getElementById("apiV1Tag").classList.toggle("hidden", !d.hasApiKey);
 
     const apiTag = document.getElementById("apiActiveTag");
@@ -1968,7 +2014,9 @@ async function loadStatus(fresh = false) {
         const qty = getQty(h);
         document.getElementById("sk-" + id).textContent = qty === null || qty === undefined ? h.status.toUpperCase() : fmtNum(qty);
         const maxInfo = (h.maxOrder !== null && h.maxOrder !== undefined && h.maxOrder !== qty) ? (" · Maks " + fmtNum(h.maxOrder)) : "";
-        document.getElementById("sk-" + id + "-s").textContent = h.status.toUpperCase() + maxInfo;
+        const hMeta = (d.storeHours?.handlers || []).find(x => x.handlerId === h.handlerId);
+        const blkInfo = hMeta?.blockLabel ? (" · ⏸ " + hMeta.blockLabel) : "";
+        document.getElementById("sk-" + id + "-s").textContent = h.status.toUpperCase() + maxInfo + blkInfo;
       };
       setSk("manual", byId["robux-manual"]);
       setSk("5d", byId["robux-5d"]);
@@ -3177,7 +3225,8 @@ async function pingSheet() {
     const d = await api("/api/webhook/ping");
     const box = document.getElementById("sheetPingBox");
     box.classList.remove("hidden");
-    box.innerHTML = '<div style="color:var(--ok);font-weight:600;">Google Sheet Bridge Terhubung</div><div class="muted" style="margin-top:3px;">Sheet: ' + esc(d.ping?.sheet) + ' · Rows: ' + esc(d.ping?.rows) + (d.meta ? ' · Katalog: ' + esc(d.meta.catalog_rows) : '') + '</div>';
+    const hrsNote = d.meta?.store_hours ? ('<div class="muted" style="margin-top:3px;">Jam Buka (Meta): ' + esc(d.meta.store_hours) + '</div>') : '';
+    box.innerHTML = '<div style="color:var(--ok);font-weight:600;">Google Sheet Bridge Terhubung</div><div class="muted" style="margin-top:3px;">Sheet: ' + esc(d.ping?.sheet) + ' · Rows: ' + esc(d.ping?.rows) + (d.meta ? ' · Katalog: ' + esc(d.meta.catalog_rows) : '') + '</div>' + hrsNote;
     toast("ok", "Google Sheet Bridge OK.");
   } catch (err) { toast("err", esc(err.message)); }
 }
