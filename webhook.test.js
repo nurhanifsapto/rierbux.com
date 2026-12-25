@@ -236,20 +236,20 @@ const srv=http.createServer((req,res)=>{
   const itemTrf = (x) => ({ id: 6083, name: "Robux Transfer", variation: "Default", unitPrice: 150, price: 139, minQuantity: 10, maxQuantity: 5000, stock: null, available: true, deliveryMethod: "robux-transfer", ...x });
   const katTrf = (stock, x) => ({ stock, products: [{ slug: "robux-transfer", name: "Robux Transfer", items: [itemTrf(x)] }] });
   const nominal = (kat, live) => w.buildSheetCatalogRows(kat, { stock: live }).rows.map((r) => Number(r.item_code.split("__")[2]));
-  const SEMUA = [50, 100, 200, 300, 500, 1000, 1500, 2000, 3000, 5000];
+  const SEMUA = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000];
 
   const trf = w.buildSheetCatalogRows(katTrf(stokTrf()));
   assert.deepStrictEqual(trf.rows.map((r) => Number(r.item_code.split("__")[2])), SEMUA);
-  assert.deepStrictEqual(trf.rows[5], { product_id: "Robux Transfer", product_name: "Robux Transfer", item_code: "robux-transfer__6083__1000", name: "1.000 Robux", amount: 139000, kind: "topup" });
-  assert.deepStrictEqual(nominal(katTrf(stokTrf({ total: 1200, maxOrder: 1200 }))), [50, 100, 200, 300, 500, 1000]);
-  assert.deepStrictEqual(nominal(katTrf(stokTrf({ maxOrder: 300 }))), [50, 100, 200, 300], "batas per order ikut dihormati");
+  assert.deepStrictEqual(trf.rows[9], { product_id: "Robux Transfer", product_name: "Robux Transfer", item_code: "robux-transfer__6083__1000", name: "1.000 Robux", amount: 139000, kind: "topup" });
+  assert.deepStrictEqual(nominal(katTrf(stokTrf({ total: 850, maxOrder: 850 }))), [100, 200, 300, 400, 500, 600, 700, 800]);
+  assert.deepStrictEqual(nominal(katTrf(stokTrf({ maxOrder: 300 }))), [100, 200, 300], "batas per order ikut dihormati");
   assert.deepStrictEqual(nominal(katTrf(stokTrf({ total: 0, maxOrder: 0, status: "out" }))), []);
   assert.deepStrictEqual(nominal(katTrf(stokTrf({ purchaseBlock: { label: "Toko lagi tutup" } }))), []);
   assert.deepStrictEqual(nominal(katTrf(null)), SEMUA, "stok tidak terbaca: pakai batas item");
   assert.deepStrictEqual(nominal(katTrf(stokTrf(), { available: false, unavailableReason: "Nggak tersedia" })), [], "produk dimatikan");
   assert.deepStrictEqual(nominal(katTrf(stokTrf({ total: 0, status: "out" }), { available: false, unavailableReason: "Stok habis" }), stokTrf()), SEMUA, "restock harus memunculkan lagi");
   // Slug produk di API resmi bisa beda; deliveryMethod yang menentukan, kodenya tetap kanonis.
-  assert.strictEqual(w.buildSheetCatalogRows({ stock: stokTrf(), products: [{ slug: "robux", name: "Robux", items: [itemTrf()] }] }).rows[0].item_code, "robux-transfer__6083__50");
+  assert.strictEqual(w.buildSheetCatalogRows({ stock: stokTrf(), products: [{ slug: "robux", name: "Robux", items: [itemTrf()] }] }).rows[0].item_code, "robux-transfer__6083__100");
 
   const spN = w.parseOrderSpec({ product_id: "Robux Transfer", item_code: "robux-transfer__6083__500", user_id: "vocblanja", zone_id: "100" });
   assert.deepStrictEqual([spN.type, spN.itemId, spN.quantity], ["robux-transfer", 6083, 500], "zone_id tidak boleh mengubah nominal");
@@ -384,30 +384,17 @@ const srv=http.createServer((req,res)=>{
   bridge3.close();
   console.log("✓ sync satu item: cek langsung ke RierBux, gangguan ≠ habis, Sheet ikut");
 
-  // 13) Robux Instan: password & backup code dititipkan GerbangAPI langsung ke bot (tidak lewat Sheet),
-  //     lalu setelah dibayar admin RierBux dikabari di chat beserta nomor RB.
-  const akun = require("./akun-titipan.js");
-  const orderInstan = { ref: "TRXOD-X#1", product_id: "Robux Instan", item_code: "robux-instan__2612", user_id: "ujiuser", zone_id: "" };
-  const kirimTitip = async (body, key = "kunci") => {
-    const d = createDashboardServer({}, { port: 0, host: "127.0.0.1", secret: "kunci" });
-    await new Promise((r) => d.server.listen(0, "127.0.0.1", r));
-    const res = await fetch(`http://127.0.0.1:${d.server.address().port}/api/titip-akun`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": key }, body: JSON.stringify(body) });
-    d.server.close(); d.server.closeAllConnections();
-    return res.status;
-  };
-  assert.strictEqual(await kirimTitip({ ref: "TRXOD-X#1", password: "rahasia;123" }, "salah"), 401);
-  assert.strictEqual(await kirimTitip({ ref: "", password: "rahasia;123" }), 400);
-  assert.throws(() => akun.pasangAkun(w.parseOrderSpec(orderInstan), orderInstan.ref), /Password Roblox tidak sampai/);
-  assert.strictEqual(await kirimTitip({ ref: "TRXOD-X#1", password: "rahasia;123", backup_codes: ["kode11aa", "kode11aa", "kode22bb", ""] }), 200);
-  const spInstan = w.parseOrderSpec(orderInstan);
-  assert.deepStrictEqual(akun.pasangAkun(spInstan, orderInstan.ref), ["kode11aa", "kode22bb"]);
-  assert.strictEqual(spInstan.robloxPassword, "rahasia;123");
-  assert.throws(() => akun.pasangAkun(w.parseOrderSpec(orderInstan), orderInstan.ref), /tidak sampai/, "titipan dihapus begitu dipakai");
-  const spGame = w.parseOrderSpec({ item_code: "blox-fruits__354", user_id: "uji" });
-  assert.deepStrictEqual(akun.pasangAkun(spGame, "TRXOD-Y#1"), [], "produk lain tidak terpengaruh");
-  const spZona = w.parseOrderSpec({ ...orderInstan, zone_id: "passlama1" });
-  akun.pasangAkun(spZona, "TRXOD-Z#1");
-  assert.strictEqual(spZona.robloxPassword, "passlama1", "password di Zone ID (cara lama) tetap jalan");
+  // 13) Robux Instan: password & backup code dibaca dari Zone ID, lalu setelah dibayar admin RierBux
+  //     dikabari di chat beserta nomor RB.
+  const akun = require("./chat-admin.js");
+  const orderInstan = { ref: "TRXOD-X#1", product_id: "Robux Instan", item_code: "robux-instan__2612", user_id: "ujiuser" };
+  const bacaZona = (zone_id) => { const s = w.parseOrderSpec({ ...orderInstan, zone_id }); return [s.robloxPassword, s.backupCodes]; };
+  assert.deepStrictEqual(bacaZona("Password: rahasia;123\nBackup: kode11aa, 1234 5678"), ["rahasia;123", ["kode11aa", "1234 5678"]]);
+  assert.deepStrictEqual(bacaZona("Password: 'a:b,c=1"), ["'a:b,c=1", []], "tanda baca password tetap utuh");
+  assert.deepStrictEqual(bacaZona("Password: 00123456"), ["00123456", []]);
+  assert.deepStrictEqual(bacaZona("passlama1"), ["passlama1", []], "isian manual tanpa label tetap jalan");
+  assert.strictEqual(bacaZona("")[0], undefined);
+  assert.strictEqual(w.parseOrderSpec({ item_code: "blox-fruits__354", user_id: "uji", zone_id: "2" }).quantity, 2, "produk lain tidak terpengaruh");
 
   const chat = [];
   let chatMati = 1;
@@ -440,13 +427,12 @@ const srv=http.createServer((req,res)=>{
   await new Promise((r) => dashBeli.server.listen(0, "127.0.0.1", r));
   const urlBeli = `http://127.0.0.1:${dashBeli.server.address().port}`;
   const postBeli = (jalur, body) => fetch(urlBeli + jalur, { method: "POST", headers: { "content-type": "application/json", "x-api-key": "kunci" }, body: JSON.stringify(body) });
-  await postBeli("/api/titip-akun", { ref: "TRXOD-W#1", password: "rahasia;123", backup_codes: ["kode11aa"] });
-  const teksBeli = await (await postBeli("/webhook/order", { ...orderInstan, ref: "TRXOD-W#1" })).text();
+  const teksBeli = await (await postBeli("/webhook/order", { ...orderInstan, ref: "TRXOD-W#1", zone_id: "Password: rahasia;123\nBackup: kode11aa" })).text();
   assert.strictEqual(specDibeli.robloxPassword, "rahasia;123");
-  assert.strictEqual(chat.length, 1);
+  assert.ok(chat.length === 1 && chat[0].content.includes("kode11aa"));
   assert.ok(!/rahasia|kode11aa/.test(teksBeli + JSON.stringify(laporan)), "rahasia pembeli tidak boleh bocor ke jawaban/Sheet");
   dashBeli.server.close(); dashBeli.server.closeAllConnections();
-  console.log("✓ Robux Instan: password dititipkan, admin dikabari lewat chat, rahasia tidak bocor");
+  console.log("✓ Robux Instan: password & backup code dari Zone ID, admin dikabari lewat chat, rahasia tidak bocor");
 
   fs.rmSync(dir,{recursive:true,force:true});
   console.log("\nSEMUA UJI LULUS");

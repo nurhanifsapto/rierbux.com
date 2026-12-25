@@ -18,7 +18,7 @@
  *   - product_id : slug RierBux (mis. "fish-it", "blox-fruits", "robux-5-hari", "robux-transfer", "robux-instan", "private-server")
  *   - item_code  : "<itemId>" atau "<slug>__<itemId>" (mis. "fish-it__7710" atau "7710")
  *   - user_id    : Username Roblox tujuan (atau rootPlaceId untuk private-server)
- *   - zone_id    : Opsional — quantity (default 1) / Game Pass ID (Robux 5 Hari) / Password Roblox (Robux Instan)
+ *   - zone_id    : Opsional — quantity (default 1) / Game Pass ID (Robux 5 Hari) / "Password: …" + baris "Backup: …" (Robux Instan)
  *
  * Semua request: POST JSON { "secret": "...", "action": "...", ...field }.
  * Semua jawaban: { "ok": true, ... } atau { "ok": false, "error": "..." }.

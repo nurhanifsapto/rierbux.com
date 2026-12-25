@@ -8,7 +8,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const akun = require("./akun-titipan.js");
+const chatAdmin = require("./chat-admin.js");
 
 /**
  * Batas tunggu satu panggilan ke Apps Script.
@@ -103,9 +103,9 @@ async function sendOutboundWebhook(eventPayload) {
  *   - item_code  : "<itemId>" atau "<slug>__<itemId>" (contoh: "fish-it__7710" atau "7710")
  *                  atau "<slug>__<itemId>__<qty>" (contoh: "robux-transfer__6083__500" = 500 Robux, qty terkunci)
  *   - user_id    : username Roblox tujuan (atau rootPlaceId untuk private-server)
- *   - zone_id    : opsional (quantity, atau gamePassId untuk robux-5-hari). Password robux-instan
- *                  dititipkan lewat POST /api/titip-akun (akun-titipan.js), bukan ditulis di Sheet;
- *                  password di zone_id (cara lama) masih diterima
+ *   - zone_id    : opsional (quantity, atau gamePassId untuk robux-5-hari). Untuk robux-instan berisi
+ *                  "Password: <password>" lalu, bila ada, baris "Backup: <kode>, <kode>" (ditulis
+ *                  GerbangAPI); tanpa label, seluruh isinya dianggap password (isian manual)
  */
 const SPECIAL_BRAND_NAMES = {
   "robux-5-hari": "Robux 5 Hari",
@@ -205,7 +205,9 @@ function parseOrderSpec(order) {
   // Interpretasi zone_id tergantung tipe produk
   if (zoneId) {
     if (type === "robux-instant") {
-      spec.robloxPassword = zoneId;
+      const [, password, kode] = zoneId.match(/^Password: ([^\r\n]*)(?:\r?\nBackup: ([\s\S]*))?$/) || [null, zoneId];
+      spec.robloxPassword = password;
+      spec.backupCodes = (kode || "").split(",").map((k) => k.trim()).filter(Boolean);
     } else if (type === "robux-5d") {
       // Bisa "qty:gamePassId" atau cuma angka (jika > 100000 dianggap gamePassId, selain itu qty)
       if (zoneId.includes(":")) {
@@ -255,8 +257,8 @@ function isCatalogItemOrderable(it, product) {
 }
 
 // Robux Transfer dijual per 1 Robux dengan jumlah bebas. GerbangAPI butuh pilihan tetap, jadi item itu
-// dipecah jadi nominal berikut (sama dengan tombol preset di Web Console).
-const NOMINAL_ROBUX_TRANSFER = [50, 100, 200, 300, 500, 1000, 1500, 2000, 3000, 5000];
+// dipecah jadi nominal berikut, mengikuti denominasi yang dijual di toko.
+const NOMINAL_ROBUX_TRANSFER = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000];
 
 /**
  * Nominal Robux Transfer yang bisa dibeli dengan stok sekarang.
@@ -736,7 +738,7 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
         await kurasHasilTertunda();
       } catch {}
       workerState.hasilTertunda = bacaHasilTertunda().length;
-      await akun.kirimChatAdmin(bot);
+      await chatAdmin.kirimChatAdmin(bot);
       // Kirim saldo/stock/jam buka ke Sheet HANYA saat berubah (atau maks tiap 5 menit) agar 99% poll read-only tanpa ScriptLock!
       const metaChanged =
         (workerState.lastSaldo && workerState.lastSaldo !== workerState.lastSentSaldo) ||
@@ -806,10 +808,9 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
         console.log(`\n⚡ [ORDER] ref=${order.ref} | ${order.product_id}/${order.item_code} | target=${order.user_id}`);
         try {
           const spec = parseOrderSpec(order);
-          const kodeCadangan = akun.pasangAkun(spec, order.ref);
           const result = await bot.buyProduct(spec);
-          akun.antrekanChatAdmin(result.order, kodeCadangan);
-          await akun.kirimChatAdmin(bot);
+          chatAdmin.antrekanChatAdmin(result.order, spec.backupCodes);
+          await chatAdmin.kirimChatAdmin(bot);
           let endingBal = null;
           try {
             const bAfter = await bot.getBalance();

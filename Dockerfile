@@ -8,7 +8,7 @@ WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev
 
-COPY rierbux.js dashboard.js dashboard-ui.js webhook.js akun-titipan.js API_DOCS.md google-apps-script.gs ./
+COPY rierbux.js dashboard.js dashboard-ui.js webhook.js chat-admin.js API_DOCS.md google-apps-script.gs ./
 COPY assets ./assets
 
 RUN mkdir -p /app/data
