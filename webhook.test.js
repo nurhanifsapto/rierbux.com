@@ -231,12 +231,12 @@ const srv=http.createServer((req,res)=>{
   situs.close();
   console.log("✓ GET diulang saat 502 sesaat, POST checkout/bayar tetap sekali");
 
-  // 9) Robux Transfer dipecah jadi 10 nominal sesuai stok (bukan 1 item seharga 1 Robux).
+  // 9) Robux Transfer dipecah jadi beberapa nominal sesuai stok (bukan 1 item seharga 1 Robux).
   const stokTrf = (x) => ({ handlerStocks: [{ handlerId: "robux-transfer", total: 20000, maxOrder: 5000, minOrder: 10, status: "ready", purchaseBlock: null, ...x }] });
   const itemTrf = (x) => ({ id: 6083, name: "Robux Transfer", variation: "Default", unitPrice: 150, price: 139, minQuantity: 10, maxQuantity: 5000, stock: null, available: true, deliveryMethod: "robux-transfer", ...x });
   const katTrf = (stock, x) => ({ stock, products: [{ slug: "robux-transfer", name: "Robux Transfer", items: [itemTrf(x)] }] });
   const nominal = (kat, live) => w.buildSheetCatalogRows(kat, { stock: live }).rows.map((r) => Number(r.item_code.split("__")[2]));
-  const SEMUA = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000];
+  const SEMUA = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1500, 2000, 5000];
 
   const trf = w.buildSheetCatalogRows(katTrf(stokTrf()));
   assert.deepStrictEqual(trf.rows.map((r) => Number(r.item_code.split("__")[2])), SEMUA);
@@ -255,7 +255,7 @@ const srv=http.createServer((req,res)=>{
   assert.deepStrictEqual([spN.type, spN.itemId, spN.quantity], ["robux-transfer", 6083, 500], "zone_id tidak boleh mengubah nominal");
   const spId = w.parseOrderSpec({ product_id: "Robux Transfer", item_code: "robux-transfer__7000__500", user_id: "vocblanja" });
   assert.deepStrictEqual([spId.itemId, spId.quantity], [7000, 500], "ID item baru tidak boleh terbaca sebagai jumlah Robux");
-  console.log("✓ Robux Transfer: 10 nominal sesuai stok, jumlah terkunci dari item_code");
+  console.log("✓ Robux Transfer: nominal sesuai stok, jumlah terkunci dari item_code");
 
   // 10) Perubahan stok di antara dua sync langsung memperbarui Sheet, tanpa unggahan sia-sia.
   const unggahan = [];
@@ -288,7 +288,7 @@ const srv=http.createServer((req,res)=>{
   bridgeMati = false;
   assert.strictEqual(await w.sinkronKatalogCepat(ws, jam + 130_000), false, "habis gagal, Apps Script diberi napas 5 menit");
   assert.strictEqual(await w.sinkronKatalogCepat(ws, jam + 362_000), true, "unggahan gagal harus dicoba lagi");
-  assert.strictEqual(unggahan[2].items.length, 10);
+  assert.strictEqual(unggahan[2].items.length, SEMUA.length);
   bridge2.close();
   console.log("✓ stok berubah → nominal di Sheet ikut, hemat unggahan");
 

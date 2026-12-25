@@ -2219,7 +2219,7 @@ class RierBuxBot {
       });
     } else if (type === "robux-instant") {
       if (!robloxPassword || String(robloxPassword).length < 8) {
-        throw new Error("Robux Instan wajib isi --roblox-pass (minimal 8 karakter).");
+        throw new Error("Password Roblox kosong atau kurang dari 8 karakter, belum ada yang dibeli. Di Sheet isinya di kolom Zone ID, di CLI pakai --roblox-pass.");
       }
       created = await this.checkoutRobuxInstant({
         itemId: itemInfo.id,

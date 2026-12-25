@@ -258,7 +258,7 @@ function isCatalogItemOrderable(it, product) {
 
 // Robux Transfer dijual per 1 Robux dengan jumlah bebas. GerbangAPI butuh pilihan tetap, jadi item itu
 // dipecah jadi nominal berikut, mengikuti denominasi yang dijual di toko.
-const NOMINAL_ROBUX_TRANSFER = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000];
+const NOMINAL_ROBUX_TRANSFER = [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1500, 2000, 5000];
 
 /**
  * Nominal Robux Transfer yang bisa dibeli dengan stok sekarang.
