@@ -8,6 +8,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const akun = require("./akun-titipan.js");
 
 /**
  * Batas tunggu satu panggilan ke Apps Script.
@@ -100,9 +101,11 @@ async function sendOutboundWebhook(eventPayload) {
  * Parse baris order dari Google Sheet / Webhook menjadi parameter `bot.buyProduct(...)`:
  *   - product_id : slug RierBux ("fish-it", "robux-5-hari", "robux-transfer", "robux-instan", "private-server")
  *   - item_code  : "<itemId>" atau "<slug>__<itemId>" (contoh: "fish-it__7710" atau "7710")
- *                  atau "robux-transfer__100" (qty 100)
+ *                  atau "<slug>__<itemId>__<qty>" (contoh: "robux-transfer__6083__500" = 500 Robux, qty terkunci)
  *   - user_id    : username Roblox tujuan (atau rootPlaceId untuk private-server)
- *   - zone_id    : opsional (quantity, atau gamePassId untuk robux-5-hari, atau password untuk robux-instan)
+ *   - zone_id    : opsional (quantity, atau gamePassId untuk robux-5-hari). Password robux-instan
+ *                  dititipkan lewat POST /api/titip-akun (akun-titipan.js), bukan ditulis di Sheet;
+ *                  password di zone_id (cara lama) masih diterima
  */
 const SPECIAL_BRAND_NAMES = {
   "robux-5-hari": "Robux 5 Hari",
@@ -158,6 +161,7 @@ function parseOrderSpec(order) {
   const rawCode = String(order.item_code || order.itemId || "").trim();
   let itemId = undefined;
   let qty = Number(order.quantity || 0) || 1;
+  let qtyTerkunci = false;
   let type = String(order.type || "").trim().toLowerCase();
 
   // Support format "slug__itemId" atau "slug__itemId__qty" — selalu utamakan slug kanonis dari item_code
@@ -166,7 +170,10 @@ function parseOrderSpec(order) {
     const parts = rawCode.split("__");
     if (parts[0]) slug = parts[0].trim().toLowerCase();
     if (/^\d+$/.test(parts[1])) itemId = Number(parts[1]);
-    if (parts[2] && /^\d+$/.test(parts[2])) qty = Number(parts[2]);
+    if (parts[2] && /^\d+$/.test(parts[2])) {
+      qty = Number(parts[2]);
+      qtyTerkunci = true;
+    }
   } else if (/^\d+$/.test(rawCode)) {
     itemId = Number(rawCode);
   }
@@ -210,13 +217,13 @@ function parseOrderSpec(order) {
         if (n > 100000) spec.gamePassId = n;
         else spec.quantity = n;
       }
-    } else if (/^\d+$/.test(zoneId) && !order.quantity) {
+    } else if (/^\d+$/.test(zoneId) && !order.quantity && !qtyTerkunci) {
       spec.quantity = Number(zoneId);
     }
   }
 
   // Untuk robux-5d / robux-transfer, itemId 1 / 6083 bisa di-resolve otomatis dari halaman jika kosong
-  if ((type === "robux-5d" || type === "robux-transfer") && itemId && itemId !== 1 && itemId !== 6083 && !order.quantity && !zoneId) {
+  if ((type === "robux-5d" || type === "robux-transfer") && itemId && itemId !== 1 && itemId !== 6083 && !order.quantity && !zoneId && !qtyTerkunci) {
     // Jika user menaruh jumlah robux di item_code (mis. product_id="robux-transfer", item_code="100")
     spec.quantity = itemId;
     spec.itemId = undefined;
@@ -247,13 +254,53 @@ function isCatalogItemOrderable(it, product) {
   return true;
 }
 
-/** Susun baris Katalog Google Sheet v3 (hanya item aktif 1:1) + hash fingerprint untuk diff-sync cepat */
-function buildSheetCatalogRows(catalog) {
+// Robux Transfer dijual per 1 Robux dengan jumlah bebas. GerbangAPI butuh pilihan tetap, jadi item itu
+// dipecah jadi nominal berikut (sama dengan tombol preset di Web Console).
+const NOMINAL_ROBUX_TRANSFER = [50, 100, 200, 300, 500, 1000, 1500, 2000, 3000, 5000];
+
+/**
+ * Nominal Robux Transfer yang bisa dibeli dengan stok sekarang.
+ * `stokSync` = stok saat katalog diambil, `stokKini` = stok terbaru (boleh kosong).
+ */
+function nominalTransferTersedia(it, stokSync, stokKini) {
+  const cari = (s) => (s?.handlerStocks || []).find((h) => h?.handlerId === "robux-transfer");
+  const siap = (h) => Boolean(h) && !h.purchaseBlock && !["unavailable", "out"].includes(h.status);
+  const h = cari(stokKini) || cari(stokSync);
+  if (h && !siap(h)) return [];
+  // Item nonaktif padahal layanannya siap = produknya memang dimatikan, bukan sekadar kehabisan stok.
+  if (it.available === false && (!h || siap(cari(stokSync)))) return [];
+  const angka = (arr) => arr.filter((v) => v !== null && v !== undefined).map(Number);
+  const maks = Math.min(...angka([it.maxQuantity, ...(h ? [h.total, h.maxOrder] : [it.stock])]), Infinity);
+  const min = Math.max(...angka([it.minQuantity, h?.minOrder]), 1);
+  return NOMINAL_ROBUX_TRANSFER.filter((n) => n >= min && n <= maks);
+}
+
+/**
+ * Susun baris Katalog Google Sheet v3 (hanya item aktif 1:1) + hash fingerprint untuk diff-sync cepat.
+ * `stock` = stok terbaru kalau lebih baru daripada `catalog.stock`.
+ */
+function buildSheetCatalogRows(catalog, { stock } = {}) {
   const rows = [];
   let skipped = 0;
   for (const p of catalog?.products || []) {
     const brand = formatGerbangBrand(p);
     for (const it of p.items || []) {
+      if (p.slug === "robux-transfer" || it.deliveryMethod === "robux-transfer") {
+        const perRobux = Number(it.price ?? it.unitPrice ?? 0);
+        const nominal = perRobux > 0 ? nominalTransferTersedia(it, catalog.stock, stock) : [];
+        skipped += NOMINAL_ROBUX_TRANSFER.length - nominal.length;
+        for (const n of nominal) {
+          rows.push({
+            product_id: SPECIAL_BRAND_NAMES["robux-transfer"],
+            product_name: SPECIAL_BRAND_NAMES["robux-transfer"],
+            item_code: `robux-transfer__${it.id}__${n}`,
+            name: `${n.toLocaleString("id-ID")} Robux`,
+            amount: Math.round(perRobux * n),
+            kind: "topup",
+          });
+        }
+        continue;
+      }
       if (!isCatalogItemOrderable(it, p)) {
         skipped += 1;
         continue;
@@ -277,16 +324,87 @@ function buildSheetCatalogRows(catalog) {
 }
 
 /** Upload katalog RierBux ke tab "Katalog" Google Sheet v3 (hanya item aktif 1:1) */
-async function uploadCatalogToSheet(catalog) {
+async function uploadCatalogToSheet(catalog, { stock } = {}) {
   if (!process.env.GSHEET_WEBHOOK_URL || !process.env.GSHEET_SECRET) return null;
-  const { rows, skipped, fingerprint } = buildSheetCatalogRows(catalog);
+  const { rows, skipped, fingerprint } = buildSheetCatalogRows(catalog, { stock });
   const up = await callSheetBridge("catalog", {
     items: rows,
     saldo_topup: catalog.riercoins !== null && catalog.riercoins !== undefined ? String(catalog.riercoins) : undefined,
   });
   uploadCatalogToSheet.lastMeta = { rows: up.rows ?? rows.length, skipped, fingerprint };
+  uploadCatalogToSheet.terakhir = { catalog, fingerprint };
   return up.rows ?? rows.length;
 }
+
+/**
+ * Dipanggil tiap poll: kalau katalog terakhir sudah tidak cocok dengan yang ada di Sheet — stok membuat
+ * nominal Robux Transfer muncul/hilang, atau ada item yang baru dicek lewat cekItemKatalog() — unggah
+ * tanpa menunggu sync berkala. Diberi jeda (60 detik, atau 5 menit setelah gagal) supaya perubahan
+ * beruntun tidak menumpuk eksekusi Apps Script.
+ */
+async function sinkronKatalogCepat(workerState, now = Date.now()) {
+  const terakhir = uploadCatalogToSheet.terakhir;
+  if (!terakhir || now < (workerState.katalogBolehLagi || 0)) return false;
+  const stock = workerState.lastStock;
+  const { rows, skipped, fingerprint } = buildSheetCatalogRows(terakhir.catalog, { stock });
+  if (fingerprint === terakhir.fingerprint) return false;
+
+  workerState.katalogBolehLagi = now + 5 * 60_000;
+  // Saldo di katalog lama sudah basi; kirim saldo terbaru.
+  const catalog = { ...terakhir.catalog, riercoins: workerState.lastSaldo ?? null };
+  workerState.catalogRows = (await uploadCatalogToSheet(catalog, { stock })) || rows.length;
+  workerState.catalogSkipped = skipped;
+  workerState.lastCatalogHash = fingerprint;
+  workerState.katalogBolehLagi = now + 60_000;
+  return true;
+}
+
+/**
+ * Cek SATU item langsung ke RierBux (tombol "Sync produk ini" di GerbangAPI). Nama, brand, harga dan
+ * aturan tersedia/tidaknya sama persis dengan yang diunggah ke Sheet. Hasilnya juga ditempel ke katalog
+ * terakhir supaya sinkronKatalogCepat() memperbarui Sheet; tanpa itu sync katalog GerbangAPI berikutnya
+ * membaca Sheet lama dan membalik statusnya lagi.
+ */
+const PRODUK_SEGAR_MS = 15_000; // sync massal: item sebrand berbagi satu kali buka halaman
+const produkSegar = new Map();
+
+async function cekItemKatalog(bot, code) {
+  const kode = String(code || "").trim();
+  if (!/^[a-z0-9-]+__[a-z0-9._-]+$/i.test(kode)) throw new Error("Kode item tidak valid (contoh: blox-fruits__354).");
+  const [slug, itemId] = kode.split("__");
+
+  for (const [k, v] of produkSegar) if (Date.now() - v.at > PRODUK_SEGAR_MS) produkSegar.delete(k);
+  if (!produkSegar.has(slug)) {
+    const { ambilProdukKatalog } = require("./rierbux.js");
+    const janji = ambilProdukKatalog(bot, slug);
+    produkSegar.set(slug, { at: Date.now(), janji });
+    janji.catch(() => produkSegar.delete(slug));
+  }
+  const { stock, ...produk } = await produkSegar.get(slug).janji;
+
+  const terakhir = uploadCatalogToSheet.terakhir;
+  const lama = terakhir?.catalog.products?.find((p) => p.slug === slug);
+  if (lama) {
+    if (typeof produk.needsJoinServer !== "boolean") produk.needsJoinServer = lama.needsJoinServer;
+    terakhir.catalog = {
+      ...terakhir.catalog,
+      ...(slug === "robux-transfer" && stock ? { stock } : {}),
+      products: terakhir.catalog.products.map((p) =>
+        p === lama ? { ...p, needsJoinServer: produk.needsJoinServer, items: produk.items } : p
+      ),
+    };
+  }
+
+  const row = buildSheetCatalogRows({ stock, products: [produk] }).rows.find((r) => r.item_code === kode);
+  if (row) return { code: kode, available: true, reason: null, name: row.name, brand: row.product_id, price: row.amount };
+  const it = produk.items.find((x) => String(x.id) === itemId);
+  return {
+    code: kode,
+    available: false,
+    reason: it ? it.unavailableReason || "Stok habis" : "Item sudah tidak ada di RierBux",
+  };
+}
+cekItemKatalog.lupakan = () => produkSegar.clear();
 
 /**
  * Klasifikasikan response dari GET /api/orders/status?publicId=...
@@ -462,6 +580,8 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
     lastPollAt: null,
     lastSaldo: null,
     lastStockStr: null,
+    lastStock: null, // jawaban getStock() terakhir yang berhasil
+    katalogBolehLagi: 0,
     lastStoreHoursStr: null,
     lastStoreHoursJson: null,
     catalogRows: 0,
@@ -542,6 +662,7 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
           if (bal && bal.riercoins !== null && bal.riercoins !== undefined) {
             workerState.lastSaldo = String(bal.riercoins);
           }
+          if (st) workerState.lastStock = st;
           if (st?.manual) {
             const manVal = st.manual.total !== undefined ? st.manual.total : st.manual.stock;
             if (manVal !== null && manVal !== undefined) {
@@ -583,6 +704,7 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
         workerState.lastCatalogCheckAt = Date.now();
         try {
           const cat = await syncCatalog(bot, { fetchAllDetails: true });
+          if (!cat.stock) cat.stock = workerState.lastStock;
           if (cat.total_items > 0) {
             const { rows, skipped, fingerprint } = buildSheetCatalogRows(cat);
             const changed = !workerState.lastCatalogHash || fingerprint !== workerState.lastCatalogHash;
@@ -600,6 +722,13 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
           console.error(`⚠️  [CATALOG CHECK] ${err.message}`);
         }
       }
+      try {
+        if (await sinkronKatalogCepat(workerState)) {
+          console.log("🔄 [KATALOG CEPAT] Stok/status item berubah → Google Sheet diperbarui.");
+        }
+      } catch (err) {
+        console.error(`⚠️  [KATALOG CEPAT] Gagal memperbarui Google Sheet: ${err.message}`);
+      }
 
       workerState.lastPollAt = fmtWIB();
       // Hasil yang pernah gagal ditulis ke Sheet dikirim ulang dulu — ini bukti uang sudah keluar.
@@ -607,6 +736,7 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
         await kurasHasilTertunda();
       } catch {}
       workerState.hasilTertunda = bacaHasilTertunda().length;
+      await akun.kirimChatAdmin(bot);
       // Kirim saldo/stock/jam buka ke Sheet HANYA saat berubah (atau maks tiap 5 menit) agar 99% poll read-only tanpa ScriptLock!
       const metaChanged =
         (workerState.lastSaldo && workerState.lastSaldo !== workerState.lastSentSaldo) ||
@@ -676,7 +806,10 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
         console.log(`\n⚡ [ORDER] ref=${order.ref} | ${order.product_id}/${order.item_code} | target=${order.user_id}`);
         try {
           const spec = parseOrderSpec(order);
+          const kodeCadangan = akun.pasangAkun(spec, order.ref);
           const result = await bot.buyProduct(spec);
+          akun.antrekanChatAdmin(result.order, kodeCadangan);
+          await akun.kirimChatAdmin(bot);
           let endingBal = null;
           try {
             const bAfter = await bot.getBalance();
@@ -855,6 +988,8 @@ module.exports = {
   normalizeProductSlug,
   isCatalogItemOrderable,
   buildSheetCatalogRows,
+  sinkronKatalogCepat,
+  cekItemKatalog,
   classifyDeliveryStatus,
   uploadCatalogToSheet,
   reportResultToSheet,

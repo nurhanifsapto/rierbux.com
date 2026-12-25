@@ -2117,6 +2117,18 @@ class RierBuxBot {
       throw new Error(`Maksimal quantity untuk ${itemInfo.name} adalah ${itemInfo.maxQuantity}.`);
     }
 
+    // Stok Robux Transfer berubah cepat: pastikan cukup SEBELUM checkout supaya alasannya jelas.
+    // Kalau stok tidak terbaca, lanjut saja — server RierBux tetap memvalidasi saat checkout.
+    if (type === "robux-transfer") {
+      const stok = await this.getStock().catch(() => null);
+      const h = stok?.handlerStocks?.find((x) => x?.handlerId === "robux-transfer");
+      if (h?.purchaseBlock) {
+        throw new Error(`Robux Transfer belum bisa diorder: ${h.purchaseBlock.label || "ditutup sementara"}.`);
+      }
+      const bisa = h ? Math.min(...[h.total, h.maxOrder].filter((v) => v !== null && v !== undefined).map(Number), Infinity) : Infinity;
+      if (qty > bisa) throw new Error(`Stok Robux Transfer kurang: bisa ${bisa}, diminta ${qty}.`);
+    }
+
     const expectedTotal = Math.round(Number(itemInfo.price ?? itemInfo.unitPrice) * qty);
 
     // 2. Validasi Username Roblox (kecuali private-server)
@@ -3084,17 +3096,117 @@ function mapHandlerId(raw) {
   return h;
 }
 
+function petaStokHandler(stock) {
+  const peta = {};
+  if (stock?.manual?.handlerId) peta[stock.manual.handlerId] = stock.manual;
+  for (const h of stock?.handlerStocks || []) {
+    if (h?.handlerId) peta[h.handlerId] = h;
+  }
+  return peta;
+}
+
+/** Item dari halaman produk (RSC) belum memuat status layanannya; pasang dari /api/products/robux-stock */
+function terapkanStokHandler(items, stockByHandler) {
+  for (const it of items) {
+    const h = stockByHandler[mapHandlerId(it.handler || it.deliveryMethod)];
+    if (!h) continue;
+    if (h.status === "unavailable" || h.status === "out") {
+      it.available = false;
+      it.unavailableReason = it.unavailableReason || (h.status === "out" ? "Stok habis" : "Nggak tersedia");
+    } else if (h.purchaseBlock) {
+      it.available = false;
+      it.unavailableReason = h.purchaseBlock.label || "Belum bisa order";
+    }
+  }
+}
+
+function itemPrivateServer(psGames, stockByHandler) {
+  const psH = stockByHandler["private-server"];
+  const psBlocked = Boolean(psH && (psH.status === "unavailable" || psH.status === "out" || psH.purchaseBlock));
+  return psGames
+    .filter((g) => g.productItemId)
+    .map((g) => {
+      const stockZero = g.stock !== null && g.stock !== undefined && Number(g.stock) <= 0;
+      const avail = g.enabled !== false && !stockZero && !psBlocked;
+      return {
+        id: g.productItemId,
+        name: g.name,
+        variation: "Private Server",
+        unitPrice: g.unitPrice,
+        price: g.unitPrice,
+        robuxPrice: g.priceRobux,
+        rootPlaceId: g.rootPlaceId,
+        stock: g.stock ?? null,
+        available: avail,
+        unavailableReason: avail
+          ? null
+          : psH?.purchaseBlock?.label || (g.enabled === false || psH?.status === "unavailable" ? "Nggak tersedia" : "Stok habis"),
+        product: { slug: "private-server", name: "Private Server" },
+        deliveryMethod: "private-server",
+      };
+    });
+}
+
+function itemLimited(lim) {
+  return (lim.items || []).map((it) => {
+    const avail = Boolean(it.available);
+    return {
+      id: it.slug,
+      name: it.name,
+      variation: "Limited",
+      unitPrice: it.unitPrice,
+      price: it.unitPrice,
+      assetId: it.assetId,
+      stock: it.readyStockCount > 0 ? it.readyStockCount : (it.isPreorder ? null : 0),
+      isPreorder: Boolean(it.isPreorder),
+      available: avail,
+      unavailableReason: avail ? null : "Stok habis",
+      product: { slug: "limited", name: "Item Limiteds" },
+      deliveryMethod: "roblox-limited",
+    };
+  });
+}
+
+/**
+ * Ambil SATU produk langsung dari RierBux dengan bentuk & aturan yang sama seperti syncCatalog().
+ * Melempar error kalau tidak terbaca — pemanggil tidak boleh menganggapnya "habis".
+ */
+async function ambilProdukKatalog(bot, slug) {
+  const stock = await bot.getStock().catch(() => null);
+  const stockByHandler = petaStokHandler(stock);
+  let items = [];
+  let name = null;
+  let needsJoinServer = null;
+  if (slug === "private-server") {
+    items = itemPrivateServer(await bot.getPopularPrivateServers(), stockByHandler);
+  } else if (slug === "limited") {
+    items = itemLimited(await bot.getLimitedsList());
+  } else {
+    const topup = ["robux-5-hari", "robux-instan", "robux-transfer"].includes(slug);
+    const [d, v1] = await Promise.all([
+      bot.getProductDetail(slug),
+      bot.apiKey ? bot.getAllV1Products(topup ? { deliveryMethod: slug } : { product: slug }).catch(() => []) : [],
+    ]);
+    name = d.name;
+    if (!topup && typeof d.needsJoinServer === "boolean") needsJoinServer = d.needsJoinServer;
+    if (v1.length > 0) {
+      items = v1;
+    } else {
+      items = d.allItems.map((it) => ({ ...it, deliveryMethod: topup ? slug : it.handler || "gift-in-game" }));
+      terapkanStokHandler(items, stockByHandler);
+    }
+  }
+  if (items.length === 0) throw new Error(`Daftar item '${slug}' tidak terbaca dari RierBux, coba lagi sebentar.`);
+  return { slug, name: cleanProductDisplayName(slug, name), needsJoinServer, items, stock };
+}
+
 async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers = true, includeLimiteds = true } = {}) {
   const [stock, storeProducts] = await Promise.all([
     bot.getStock().catch(() => null),
     bot.getStoreProductsList().catch(() => []),
   ]);
 
-  const stockByHandler = {};
-  if (stock?.manual?.handlerId) stockByHandler[stock.manual.handlerId] = stock.manual;
-  for (const h of stock?.handlerStocks || []) {
-    if (h?.handlerId) stockByHandler[h.handlerId] = h;
-  }
+  const stockByHandler = petaStokHandler(stock);
 
   let balance = null;
   try {
@@ -3171,69 +3283,21 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
     }
 
     // Pada mode RSC fallback, sinkronkan status handler real-time (/api/products/robux-stock)
-    for (const it of allItems) {
-      const h = stockByHandler[mapHandlerId(it.handler || it.deliveryMethod)];
-      if (!h) continue;
-      if (h.status === "unavailable" || h.status === "out") {
-        it.available = false;
-        it.unavailableReason = it.unavailableReason || (h.status === "out" ? "Stok habis" : "Nggak tersedia");
-      } else if (h.purchaseBlock) {
-        it.available = false;
-        it.unavailableReason = h.purchaseBlock.label || "Belum bisa order";
-      }
-    }
+    terapkanStokHandler(allItems, stockByHandler);
   }
 
   // Tambahkan juga 60 Private Server populer & 71+ Item Limiteds (tidak ada di /api/v1/products)
   if (includePrivateServers) {
     try {
       const psGames = await bot.getPopularPrivateServers();
-      const psH = stockByHandler["private-server"];
-      const psBlocked = Boolean(psH && (psH.status === "unavailable" || psH.status === "out" || psH.purchaseBlock));
-      psGames.forEach((g) => {
-        if (!g.productItemId) return;
-        const stockZero = g.stock !== null && g.stock !== undefined && Number(g.stock) <= 0;
-        const avail = g.enabled !== false && !stockZero && !psBlocked;
-        allItems.push({
-          id: g.productItemId,
-          name: g.name,
-          variation: "Private Server",
-          unitPrice: g.unitPrice,
-          price: g.unitPrice,
-          robuxPrice: g.priceRobux,
-          rootPlaceId: g.rootPlaceId,
-          stock: g.stock ?? null,
-          available: avail,
-          unavailableReason: avail
-            ? null
-            : psH?.purchaseBlock?.label || (g.enabled === false || psH?.status === "unavailable" ? "Nggak tersedia" : "Stok habis"),
-          product: { slug: "private-server", name: "Private Server" },
-          deliveryMethod: "private-server",
-        });
-      });
+      allItems.push(...itemPrivateServer(psGames, stockByHandler));
     } catch {}
   }
 
   if (includeLimiteds) {
     try {
       const lim = await bot.getLimitedsList();
-      (lim.items || []).forEach((it) => {
-        const avail = Boolean(it.available);
-        allItems.push({
-          id: it.slug,
-          name: it.name,
-          variation: "Limited",
-          unitPrice: it.unitPrice,
-          price: it.unitPrice,
-          assetId: it.assetId,
-          stock: it.readyStockCount > 0 ? it.readyStockCount : (it.isPreorder ? null : 0),
-          isPreorder: Boolean(it.isPreorder),
-          available: avail,
-          unavailableReason: avail ? null : "Stok habis",
-          product: { slug: "limited", name: "Item Limiteds" },
-          deliveryMethod: "roblox-limited",
-        });
-      });
+      allItems.push(...itemLimited(lim));
     } catch {}
   }
 
@@ -4566,6 +4630,7 @@ module.exports = {
   CookieJar,
   DEFAULT_ACTION_IDS,
   syncCatalog,
+  ambilProdukKatalog,
   cleanProductDisplayName,
   detectNeedsJoinServerFromRsc,
   parseContactSchedule,

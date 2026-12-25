@@ -12,6 +12,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const akun = require("./akun-titipan.js");
 const http = require("http");
 const { buildDashboardHtml } = require("./dashboard-ui.js");
 
@@ -1124,7 +1125,12 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
 
         pushLog("ord", `🔗 [WEBHOOK ORDER] ref=${body.ref || "-"} | ${spec.slug || spec.type} item=${spec.itemId || "auto"} x${spec.quantity} (${spec.robloxUsername || spec.placeId || "-"})`);
         try {
+          const kodeCadangan = spec.dryRun ? [] : akun.pasangAkun(spec, body.ref);
           const result = await bot.buyProduct(spec);
+          if (!result.dryRun) {
+            akun.antrekanChatAdmin(result.order, kodeCadangan);
+            await akun.kirimChatAdmin(bot);
+          }
           let endingBal = null;
           let deliveryStatus = result.dryRun ? "DRY_RUN" : "PROCESSING";
           let deliveryReason = "";
@@ -1203,6 +1209,24 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
         }
         pushLog("ok", `📦 [SYNC CATALOG] ${cat.total_products} produk, ${activeRows.length} aktif (${skipped} habis/nonaktif dilewati)${sheetRows !== null ? ` → Sheet: ${sheetRows} baris` : ""}`);
         return sendJson(res, 200, { ok: true, total_products: cat.total_products, total_items: cat.total_items, active_items: activeRows.length, skipped_unavailable: skipped, sheet_rows: sheetRows });
+      }
+
+      // GerbangAPI menitipkan password & backup code Robux Instan sebelum menulis baris order di Sheet.
+      if (req.method === "POST" && pathname === "/api/titip-akun") {
+        const body = await readJsonBody(req);
+        if (!checkAuth(req, res, body.secret)) return;
+        akun.titipAkun(body);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Dipakai tombol "Sync produk ini" di GerbangAPI (Relasi Produk): cek satu item langsung ke RierBux.
+      if (req.method === "POST" && pathname === "/api/sync-item") {
+        const body = await readJsonBody(req);
+        if (!checkAuth(req, res, body.secret)) return;
+        const { cekItemKatalog } = require("./webhook.js");
+        const item = await cekItemKatalog(bot, body.code);
+        pushLog("info", `🔎 [SYNC ITEM] ${item.code} → ${item.available ? `tersedia, ${item.price} RC` : item.reason}`);
+        return sendJson(res, 200, { ok: true, item });
       }
 
       if (req.method === "GET" && pathname === "/api/webhook/ping") {

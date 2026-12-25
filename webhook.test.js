@@ -231,6 +231,223 @@ const srv=http.createServer((req,res)=>{
   situs.close();
   console.log("✓ GET diulang saat 502 sesaat, POST checkout/bayar tetap sekali");
 
+  // 9) Robux Transfer dipecah jadi 10 nominal sesuai stok (bukan 1 item seharga 1 Robux).
+  const stokTrf = (x) => ({ handlerStocks: [{ handlerId: "robux-transfer", total: 20000, maxOrder: 5000, minOrder: 10, status: "ready", purchaseBlock: null, ...x }] });
+  const itemTrf = (x) => ({ id: 6083, name: "Robux Transfer", variation: "Default", unitPrice: 150, price: 139, minQuantity: 10, maxQuantity: 5000, stock: null, available: true, deliveryMethod: "robux-transfer", ...x });
+  const katTrf = (stock, x) => ({ stock, products: [{ slug: "robux-transfer", name: "Robux Transfer", items: [itemTrf(x)] }] });
+  const nominal = (kat, live) => w.buildSheetCatalogRows(kat, { stock: live }).rows.map((r) => Number(r.item_code.split("__")[2]));
+  const SEMUA = [50, 100, 200, 300, 500, 1000, 1500, 2000, 3000, 5000];
+
+  const trf = w.buildSheetCatalogRows(katTrf(stokTrf()));
+  assert.deepStrictEqual(trf.rows.map((r) => Number(r.item_code.split("__")[2])), SEMUA);
+  assert.deepStrictEqual(trf.rows[5], { product_id: "Robux Transfer", product_name: "Robux Transfer", item_code: "robux-transfer__6083__1000", name: "1.000 Robux", amount: 139000, kind: "topup" });
+  assert.deepStrictEqual(nominal(katTrf(stokTrf({ total: 1200, maxOrder: 1200 }))), [50, 100, 200, 300, 500, 1000]);
+  assert.deepStrictEqual(nominal(katTrf(stokTrf({ maxOrder: 300 }))), [50, 100, 200, 300], "batas per order ikut dihormati");
+  assert.deepStrictEqual(nominal(katTrf(stokTrf({ total: 0, maxOrder: 0, status: "out" }))), []);
+  assert.deepStrictEqual(nominal(katTrf(stokTrf({ purchaseBlock: { label: "Toko lagi tutup" } }))), []);
+  assert.deepStrictEqual(nominal(katTrf(null)), SEMUA, "stok tidak terbaca: pakai batas item");
+  assert.deepStrictEqual(nominal(katTrf(stokTrf(), { available: false, unavailableReason: "Nggak tersedia" })), [], "produk dimatikan");
+  assert.deepStrictEqual(nominal(katTrf(stokTrf({ total: 0, status: "out" }), { available: false, unavailableReason: "Stok habis" }), stokTrf()), SEMUA, "restock harus memunculkan lagi");
+  // Slug produk di API resmi bisa beda; deliveryMethod yang menentukan, kodenya tetap kanonis.
+  assert.strictEqual(w.buildSheetCatalogRows({ stock: stokTrf(), products: [{ slug: "robux", name: "Robux", items: [itemTrf()] }] }).rows[0].item_code, "robux-transfer__6083__50");
+
+  const spN = w.parseOrderSpec({ product_id: "Robux Transfer", item_code: "robux-transfer__6083__500", user_id: "vocblanja", zone_id: "100" });
+  assert.deepStrictEqual([spN.type, spN.itemId, spN.quantity], ["robux-transfer", 6083, 500], "zone_id tidak boleh mengubah nominal");
+  const spId = w.parseOrderSpec({ product_id: "Robux Transfer", item_code: "robux-transfer__7000__500", user_id: "vocblanja" });
+  assert.deepStrictEqual([spId.itemId, spId.quantity], [7000, 500], "ID item baru tidak boleh terbaca sebagai jumlah Robux");
+  console.log("✓ Robux Transfer: 10 nominal sesuai stok, jumlah terkunci dari item_code");
+
+  // 10) Perubahan stok di antara dua sync langsung memperbarui Sheet, tanpa unggahan sia-sia.
+  const unggahan = [];
+  let bridgeMati = false;
+  const bridge2 = http.createServer((req, res) => {
+    let b = ""; req.on("data", (c) => (b += c));
+    req.on("end", () => {
+      if (bridgeMati) { res.writeHead(500); return res.end('{"ok":false,"error":"meledak"}'); }
+      const j = JSON.parse(b); unggahan.push(j);
+      res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, rows: j.items.length }));
+    });
+  });
+  await new Promise((r) => bridge2.listen(0, "127.0.0.1", r));
+  process.env.GSHEET_WEBHOOK_URL = `http://127.0.0.1:${bridge2.address().port}/exec`;
+  const ws = { lastSaldo: "777", lastStock: stokTrf() };
+  let jam = 1_000_000;
+  assert.strictEqual(await w.sinkronKatalogCepat(ws, jam), false, "belum pernah unggah katalog: jangan apa-apa");
+  await w.uploadCatalogToSheet({ ...katTrf(stokTrf()), riercoins: 111 });
+  assert.strictEqual(await w.sinkronKatalogCepat(ws, jam), false, "stok sama: tidak ada unggahan");
+  assert.strictEqual(unggahan.length, 1);
+  ws.lastStock = stokTrf({ total: 400, maxOrder: 400 });
+  assert.strictEqual(await w.sinkronKatalogCepat(ws, jam), true);
+  assert.strictEqual(unggahan[1].items.length, 4);
+  assert.strictEqual(unggahan[1].saldo_topup, "777", "saldo lama tidak boleh menimpa saldo terbaru");
+  assert.ok(ws.lastCatalogHash, "hash ikut diperbarui supaya sync berikutnya tidak mengunggah ulang");
+  ws.lastStock = stokTrf();
+  assert.strictEqual(await w.sinkronKatalogCepat(ws, jam + 30_000), false, "jeda minimal 60 detik");
+  bridgeMati = true;
+  await assert.rejects(w.sinkronKatalogCepat(ws, jam + 61_000));
+  bridgeMati = false;
+  assert.strictEqual(await w.sinkronKatalogCepat(ws, jam + 130_000), false, "habis gagal, Apps Script diberi napas 5 menit");
+  assert.strictEqual(await w.sinkronKatalogCepat(ws, jam + 362_000), true, "unggahan gagal harus dicoba lagi");
+  assert.strictEqual(unggahan[2].items.length, 10);
+  bridge2.close();
+  console.log("✓ stok berubah → nominal di Sheet ikut, hemat unggahan");
+
+  // 11) Stok dicek lagi tepat sebelum beli; kalau kurang, berhenti SEBELUM checkout.
+  const botBeli = (stock) => {
+    const b = new rb.RierBuxBot({ sessionPath: path.join(dir, "sesi-uji2.json"), actionCachePath: path.join(dir, "aksi-uji2.json") });
+    b.ensureAuth = async () => true;
+    b.getProductDetail = async () => ({ pagePath: "/topup/robux-transfer", name: "Robux Transfer", allItems: [itemTrf()] });
+    b.getStock = async () => { if (!stock) throw new Error("mati"); return stock; };
+    b.checkRobloxUsername = async () => ({ valid: true, user: { id: 1, username: "uji", displayName: "uji" } });
+    b.getBalance = async () => ({ riercoins: 1e9 });
+    b.checkout = 0;
+    b.checkoutRobuxTransfer = async () => { b.checkout += 1; return { publicId: null }; };
+    return b;
+  };
+  const beli = { type: "robux-transfer", itemId: 6083, quantity: 500, robloxUsername: "uji", dryRun: false };
+  for (const [stok, pola] of [[stokTrf({ total: 400, maxOrder: 400 }), /Stok Robux Transfer kurang: bisa 400, diminta 500/], [stokTrf({ purchaseBlock: { label: "Lagi istirahat" } }), /Lagi istirahat/]]) {
+    const b = botBeli(stok);
+    await assert.rejects(b.buyProduct(beli), pola);
+    assert.strictEqual(b.checkout, 0, "tidak boleh sampai checkout");
+  }
+  for (const stok of [stokTrf(), null]) {
+    const out = await botBeli(stok).buyProduct({ ...beli, dryRun: true });
+    assert.deepStrictEqual([out.preview.quantity, out.preview.expectedTotal], [500, 69500]);
+  }
+  console.log("✓ stok kurang/ditutup → berhenti sebelum checkout");
+
+  // 12) Sync SATU item (tombol ⟳ di GerbangAPI): dicek langsung ke RierBux, Sheet ikut diperbarui.
+  const venom = (x) => ({ id: 354, name: "Venom", variation: "Permanent Fruits", unitPrice: 346500, price: 346500, stock: null, available: true, handler: "robux-manual", ...x });
+  const gas = { id: 356, name: "Gas", variation: "Permanent Fruits", unitPrice: 247500, price: 247500, stock: null, available: true, handler: "robux-manual" };
+  const stokManual = (x) => ({ manual: { handlerId: "robux-manual", total: 9, status: "ready", purchaseBlock: null, ...x }, handlerStocks: stokTrf().handlerStocks });
+  let halaman = 0;
+  const botItem = (items, { stock = stokManual(), v1 } = {}) => ({
+    apiKey: v1 ? "uji" : "",
+    getStock: async () => stock,
+    getProductDetail: async (slug) => { halaman += 1; if (items instanceof Error) throw items; return { slug, name: "Blox Fruits", needsJoinServer: false, allItems: items }; },
+    getAllV1Products: async () => v1,
+    getLimitedsList: async () => ({ items: [{ slug: "bighead", name: "Bighead", unitPrice: 50000, readyStockCount: 1, available: true }] }),
+    getPopularPrivateServers: async () => [{ productItemId: 77, name: "Brookhaven", unitPrice: 1000, stock: null, enabled: true }],
+  });
+  const cek = (bot, code) => { w.cekItemKatalog.lupakan(); return w.cekItemKatalog(bot, code); };
+
+  assert.deepStrictEqual(await cek(botItem([venom(), gas]), "blox-fruits__354"), {
+    code: "blox-fruits__354", available: true, reason: null, name: "[Permanent Fruits] Venom", brand: "Blox Fruits (Tanpa Join)", price: 346500,
+  });
+  const habis = await cek(botItem([venom({ stock: 0, available: false, unavailableReason: "Stok habis" }), gas]), "blox-fruits__354");
+  assert.deepStrictEqual([habis.available, habis.reason], [false, "Stok habis"]);
+  const hilang = await cek(botItem([gas]), "blox-fruits__354");
+  assert.deepStrictEqual([hilang.available, hilang.reason], [false, "Item sudah tidak ada di RierBux"]);
+  const tutup = await cek(botItem([venom()], { stock: stokManual({ status: "unavailable" }) }), "blox-fruits__354");
+  assert.strictEqual(tutup.available, false, "status layanan RierBux ikut dihormati, sama seperti sync katalog");
+  assert.strictEqual((await cek(botItem([venom()], { v1: [venom({ price: 300000 })] }), "blox-fruits__354")).price, 300000, "harga mengikuti API resmi, sama seperti sync katalog");
+  assert.strictEqual((await cek(botItem([itemTrf()]), "robux-transfer__6083__500")).price, 69500);
+  assert.strictEqual((await cek(botItem([]), "limited__bighead")).price, 50000);
+  assert.strictEqual((await cek(botItem([]), "private-server__77")).available, true);
+  // Gagal membaca BUKAN berarti habis: harus error, jangan menonaktifkan produk.
+  await assert.rejects(cek(botItem(new Error("Gagal memuat halaman (HTTP 502)")), "blox-fruits__354"), /502/);
+  await assert.rejects(cek(botItem([]), "blox-fruits__354"), /tidak terbaca/);
+  await assert.rejects(cek(botItem([venom()]), "../../etc"), /Kode item/);
+  // Sync massal dari GerbangAPI: item sebrand cukup satu kali buka halaman.
+  halaman = 0;
+  w.cekItemKatalog.lupakan();
+  const botSebrand = botItem([venom(), gas]);
+  await Promise.all([w.cekItemKatalog(botSebrand, "blox-fruits__354"), w.cekItemKatalog(botSebrand, "blox-fruits__356")]);
+  assert.strictEqual(halaman, 1);
+
+  const unggah3 = [];
+  const bridge3 = http.createServer((req, res) => {
+    let b = ""; req.on("data", (c) => (b += c));
+    req.on("end", () => { unggah3.push(JSON.parse(b)); res.writeHead(200, { "content-type": "application/json" }); res.end('{"ok":true}'); });
+  });
+  await new Promise((r) => bridge3.listen(0, "127.0.0.1", r));
+  process.env.GSHEET_WEBHOOK_URL = `http://127.0.0.1:${bridge3.address().port}/exec`;
+  const kodeSheet = (u) => u.items.map((i) => i.item_code).sort();
+  await w.uploadCatalogToSheet({ stock: null, products: [
+    { slug: "blox-fruits", name: "Blox Fruits", needsJoinServer: false, items: [venom({ stock: 0, available: false }), gas] },
+    { slug: "fish-it", name: "Fish It!", needsJoinServer: true, items: [{ id: 1, name: "VIP", price: 100, stock: null, available: true }] },
+  ] });
+  assert.deepStrictEqual(kodeSheet(unggah3[0]), ["blox-fruits__356", "fish-it__1"]);
+  const { createDashboardServer } = require("./dashboard.js");
+  const ws3 = {};
+  const dash = createDashboardServer(botItem([venom(), gas]), { port: 0, host: "127.0.0.1", secret: "kunci", workerState: ws3 });
+  await new Promise((r) => dash.server.listen(0, "127.0.0.1", r));
+  const post = (body, key) => fetch(`http://127.0.0.1:${dash.server.address().port}/api/sync-item`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": key }, body: JSON.stringify(body) });
+  w.cekItemKatalog.lupakan();
+  assert.strictEqual((await post({ code: "blox-fruits__354" }, "salah")).status, 401);
+  const jawab = await (await post({ code: "blox-fruits__354" }, "kunci")).json();
+  assert.deepStrictEqual([jawab.ok, jawab.item.available, jawab.item.price], [true, true, 346500]);
+  assert.strictEqual(await w.sinkronKatalogCepat(ws3, 5_000_000), true, "item yang aktif lagi harus masuk Sheet");
+  assert.deepStrictEqual(kodeSheet(unggah3[1]), ["blox-fruits__354", "blox-fruits__356", "fish-it__1"], "produk lain tidak hilang");
+  assert.strictEqual(await w.sinkronKatalogCepat(ws3, 9_000_000), false);
+  dash.server.close(); dash.server.closeAllConnections();
+  bridge3.close();
+  console.log("✓ sync satu item: cek langsung ke RierBux, gangguan ≠ habis, Sheet ikut");
+
+  // 13) Robux Instan: password & backup code dititipkan GerbangAPI langsung ke bot (tidak lewat Sheet),
+  //     lalu setelah dibayar admin RierBux dikabari di chat beserta nomor RB.
+  const akun = require("./akun-titipan.js");
+  const orderInstan = { ref: "TRXOD-X#1", product_id: "Robux Instan", item_code: "robux-instan__2612", user_id: "ujiuser", zone_id: "" };
+  const kirimTitip = async (body, key = "kunci") => {
+    const d = createDashboardServer({}, { port: 0, host: "127.0.0.1", secret: "kunci" });
+    await new Promise((r) => d.server.listen(0, "127.0.0.1", r));
+    const res = await fetch(`http://127.0.0.1:${d.server.address().port}/api/titip-akun`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": key }, body: JSON.stringify(body) });
+    d.server.close(); d.server.closeAllConnections();
+    return res.status;
+  };
+  assert.strictEqual(await kirimTitip({ ref: "TRXOD-X#1", password: "rahasia;123" }, "salah"), 401);
+  assert.strictEqual(await kirimTitip({ ref: "", password: "rahasia;123" }), 400);
+  assert.throws(() => akun.pasangAkun(w.parseOrderSpec(orderInstan), orderInstan.ref), /Password Roblox tidak sampai/);
+  assert.strictEqual(await kirimTitip({ ref: "TRXOD-X#1", password: "rahasia;123", backup_codes: ["kode11aa", "kode11aa", "kode22bb", ""] }), 200);
+  const spInstan = w.parseOrderSpec(orderInstan);
+  assert.deepStrictEqual(akun.pasangAkun(spInstan, orderInstan.ref), ["kode11aa", "kode22bb"]);
+  assert.strictEqual(spInstan.robloxPassword, "rahasia;123");
+  assert.throws(() => akun.pasangAkun(w.parseOrderSpec(orderInstan), orderInstan.ref), /tidak sampai/, "titipan dihapus begitu dipakai");
+  const spGame = w.parseOrderSpec({ item_code: "blox-fruits__354", user_id: "uji" });
+  assert.deepStrictEqual(akun.pasangAkun(spGame, "TRXOD-Y#1"), [], "produk lain tidak terpengaruh");
+  const spZona = w.parseOrderSpec({ ...orderInstan, zone_id: "passlama1" });
+  akun.pasangAkun(spZona, "TRXOD-Z#1");
+  assert.strictEqual(spZona.robloxPassword, "passlama1", "password di Zone ID (cara lama) tetap jalan");
+
+  const chat = [];
+  let chatMati = 1;
+  const botChat = { sendChatMessage: async (m) => { chat.push(m); if (chatMati-- > 0) throw new Error("HTTP 502"); return {}; } };
+  const beliInstan = { type: "robux-instant", publicId: "RB-UJI123", itemName: "160 Robux", quantity: 1, roblox: { username: "ujiuser" } };
+  akun.antrekanChatAdmin({ ...beliInstan, type: "product" }, []);
+  await akun.kirimChatAdmin(botChat);
+  assert.strictEqual(chat.length, 0, "hanya Robux Instan yang perlu chat admin");
+  akun.antrekanChatAdmin(beliInstan, ["kode11aa", "kode22bb"]);
+  await akun.kirimChatAdmin(botChat);
+  await akun.kirimChatAdmin(botChat);
+  await akun.kirimChatAdmin(botChat);
+  assert.strictEqual(chat.length, 2, "gagal sekali lalu terkirim, tidak dikirim lagi");
+  assert.strictEqual(chat[0].clientNonce, chat[1].clientNonce, "nonce sama supaya percobaan ulang tidak menggandakan pesan");
+  for (const isi of ["RB-UJI123", "160 Robux", "ujiuser", "kode11aa", "kode22bb"]) assert.ok(chat[1].content.includes(isi), isi);
+  assert.ok(!chat[1].content.includes("rahasia"), "password tidak ikut ke chat");
+  akun.antrekanChatAdmin(beliInstan, []);
+  await akun.kirimChatAdmin(botChat);
+  assert.ok(chat[2].content.includes("RB-UJI123") && !/backup/i.test(chat[2].content), "tanpa backup code tetap mengabari admin");
+
+  // Jalur lengkap lewat webhook langsung: password sampai ke pembelian, chat terkirim, dan
+  // tidak ada rahasia yang ikut ke jawaban maupun hasil di Sheet.
+  let specDibeli = null;
+  const laporan = [];
+  chat.length = 0;
+  const dashBeli = createDashboardServer(
+    { ...botChat, buyProduct: async (sp) => { specDibeli = sp; return { dryRun: false, order: beliInstan }; }, getBalance: async () => ({ riercoins: 1 }), getOrderStatus: async () => ({ paymentStatus: "paid", itemStatuses: ["pending"] }) },
+    { port: 0, host: "127.0.0.1", secret: "kunci", reportResultToSheet: async (x) => laporan.push(x) }
+  );
+  await new Promise((r) => dashBeli.server.listen(0, "127.0.0.1", r));
+  const urlBeli = `http://127.0.0.1:${dashBeli.server.address().port}`;
+  const postBeli = (jalur, body) => fetch(urlBeli + jalur, { method: "POST", headers: { "content-type": "application/json", "x-api-key": "kunci" }, body: JSON.stringify(body) });
+  await postBeli("/api/titip-akun", { ref: "TRXOD-W#1", password: "rahasia;123", backup_codes: ["kode11aa"] });
+  const teksBeli = await (await postBeli("/webhook/order", { ...orderInstan, ref: "TRXOD-W#1" })).text();
+  assert.strictEqual(specDibeli.robloxPassword, "rahasia;123");
+  assert.strictEqual(chat.length, 1);
+  assert.ok(!/rahasia|kode11aa/.test(teksBeli + JSON.stringify(laporan)), "rahasia pembeli tidak boleh bocor ke jawaban/Sheet");
+  dashBeli.server.close(); dashBeli.server.closeAllConnections();
+  console.log("✓ Robux Instan: password dititipkan, admin dikabari lewat chat, rahasia tidak bocor");
+
   fs.rmSync(dir,{recursive:true,force:true});
   console.log("\nSEMUA UJI LULUS");
 })().catch(e=>{ console.error("GAGAL:",e.message); process.exit(1); });
