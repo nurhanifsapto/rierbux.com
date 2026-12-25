@@ -1996,11 +1996,14 @@ class RierBuxBot {
     return { publicId, redirectUrl: res.redirectUrl, data: res.data };
   }
 
-  async checkoutRobuxInstant({ itemId, quantity = 1, robloxUsername, robloxPassword }) {
+  async checkoutRobuxInstant({ itemId, quantity = 1, robloxUsername, robloxUserId, robloxDisplayName, robloxPassword, expectedTotal }) {
     const res = await this.callServerAction("/topup/robux-instan", "checkoutInstantAction", {
       itemId: Number(itemId),
       quantity: Number(quantity),
+      expectedTotal: Number(expectedTotal),
       robloxUsername: String(robloxUsername),
+      robloxUserId: Number(robloxUserId),
+      robloxDisplayName: String(robloxDisplayName || robloxUsername),
       robloxPassword: String(robloxPassword),
     });
     const publicId = extractOrderPublicId(res.redirectUrl) || res.data?.publicId || null;
@@ -2225,7 +2228,10 @@ class RierBuxBot {
         itemId: itemInfo.id,
         quantity: qty,
         robloxUsername: rbxUser.username,
+        robloxUserId: rbxUser.id,
+        robloxDisplayName: rbxUser.displayName,
         robloxPassword,
+        expectedTotal,
       });
     } else {
       const orderInputs =

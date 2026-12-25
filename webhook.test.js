@@ -396,6 +396,18 @@ const srv=http.createServer((req,res)=>{
   assert.strictEqual(bacaZona("")[0], undefined);
   assert.strictEqual(w.parseOrderSpec({ item_code: "blox-fruits__354", user_id: "uji", zone_id: "2" }).quantity, 2, "produk lain tidak terpengaruh");
 
+  // Payload checkout harus sama dengan form RierBux; field yang kurang ditolak "Validasi gagal".
+  const aksi = [];
+  const botInstan = Object.assign(new rb.RierBuxBot({ sessionPath: path.join(dir, "sesi-uji3.json"), actionCachePath: path.join(dir, "aksi-uji3.json") }), {
+    ensureAuth: async () => true,
+    getProductDetail: async () => ({ pagePath: "/topup/robux-instan", name: "Robux Instan", allItems: [{ id: 2612, name: "160 Robux", price: 28520, unitPrice: 30000, minQuantity: 1, maxQuantity: 5, available: true }] }),
+    checkRobloxUsername: async () => ({ valid: true, user: { id: 99, username: "ujiuser", displayName: "Uji User" } }),
+    getBalance: async () => ({ riercoins: 1e6 }),
+    callServerAction: async (_, nama, isi) => { aksi.push([nama, isi]); throw new Error("stop sebelum bayar"); },
+  });
+  await assert.rejects(botInstan.buyProduct(w.parseOrderSpec({ ...orderInstan, zone_id: "Password: rahasia;123" })), /stop sebelum bayar/);
+  assert.deepStrictEqual(aksi, [["checkoutInstantAction", { itemId: 2612, quantity: 1, expectedTotal: 28520, robloxUsername: "ujiuser", robloxUserId: 99, robloxDisplayName: "Uji User", robloxPassword: "rahasia;123" }]]);
+
   const chat = [];
   let chatMati = 1;
   const botChat = { sendChatMessage: async (m) => { chat.push(m); if (chatMati-- > 0) throw new Error("HTTP 502"); return {}; } };
