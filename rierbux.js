@@ -83,6 +83,10 @@ const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
 
+// Status gangguan sesaat di gateway/Cloudflare (bukan kesalahan permintaan) yang layak dicoba ulang
+const TRANSIENT_HTTP_STATUS = new Set([429, 502, 503, 504, 520, 521, 522, 523, 524]);
+const READ_RETRY_DELAYS_MS = [1000, 3000, 6000];
+
 // Default Next.js Server Action IDs (live-verified; otomatis di-refresh dari JS chunks bila berubah)
 const DEFAULT_ACTION_IDS = {
   // Cart
@@ -733,6 +737,7 @@ class RierBuxBot {
     this.apiKey = opts.apiKey || process.env.RIERBUX_API_KEY || "";
     this.sessionPath = opts.sessionPath || SESSION_PATH;
     this.actionCachePath = opts.actionCachePath || ACTION_CACHE_PATH;
+    this.readRetryDelaysMs = opts.readRetryDelaysMs || READ_RETRY_DELAYS_MS;
 
     this.session = null;
     this.jar = new CookieJar();
@@ -831,10 +836,36 @@ class RierBuxBot {
     }
   }
 
+  /**
+   * fetch() untuk permintaan BACA (GET): gangguan sesaat (502/503/504/dst. atau koneksi putus)
+   * dicoba ulang. Tanpa ini satu 502 sedetik saja membuat order dicatat FAILED permanen.
+   * JANGAN dipakai untuk POST (checkout/bayar): 502 di sana belum tentu gagal, jadi mengulang
+   * bisa berarti belanja dua kali.
+   */
+  async fetchRead(url, init = {}) {
+    for (let i = 0; ; i++) {
+      const bisaUlang = i < this.readRetryDelaysMs.length;
+      let alasan;
+      try {
+        const res = await fetch(url, init);
+        if (!bisaUlang || !TRANSIENT_HTTP_STATUS.has(res.status)) return res;
+        alasan = `HTTP ${res.status}`;
+        await res.body?.cancel().catch(() => {});
+      } catch (err) {
+        if (!bisaUlang) throw err;
+        alasan = err.message;
+      }
+      const jeda = this.readRetryDelaysMs[i];
+      console.log(`🔁 [RETRY ${i + 1}/${this.readRetryDelaysMs.length}] ${new URL(url).pathname} → ${alasan}, coba lagi ${jeda / 1000}d`);
+      await new Promise((r) => setTimeout(r, jeda));
+    }
+  }
+
   async fetchJson(urlPath, { method = "GET", body, headers = {}, requireAuth = false, _retried = false } = {}) {
     if (requireAuth) await this.ensureAuth();
     const fullUrl = urlPath.startsWith("http") ? urlPath : `${this.baseUrl}${urlPath}`;
-    const res = await fetch(fullUrl, {
+    const doFetch = method === "GET" ? this.fetchRead.bind(this) : fetch;
+    const res = await doFetch(fullUrl, {
       method,
       headers: this.baseHeaders({
         accept: "application/json",
@@ -871,7 +902,7 @@ class RierBuxBot {
         u.searchParams.set(k, String(v));
       }
     }
-    const res = await fetch(u.toString(), {
+    const res = await this.fetchRead(u.toString(), {
       headers: {
         accept: "application/json",
         authorization: `Bearer ${this.apiKey}`,
@@ -893,7 +924,7 @@ class RierBuxBot {
   async fetchPageRsc(pagePath, { requireAuth = false, _retried = false } = {}) {
     if (requireAuth) await this.ensureAuth();
     const fullUrl = pagePath.startsWith("http") ? pagePath : `${this.baseUrl}${pagePath}`;
-    const res = await fetch(fullUrl, {
+    const res = await this.fetchRead(fullUrl, {
       headers: this.baseHeaders({
         accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         referer: `${this.baseUrl}/`,

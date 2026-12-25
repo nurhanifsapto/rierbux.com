@@ -187,6 +187,50 @@ const srv=http.createServer((req,res)=>{
   assert.strictEqual(sumClosed.shortLabel, "Toko Tutup");
   console.log("✓ parseContactSchedule & buildStoreHoursSummary (live/offline/closed/purchaseBlock) lulus");
 
+  // 8) Gangguan sesaat (502) saat MEMBACA rierbux.com tidak boleh langsung menggagalkan order,
+  //    tapi POST (checkout/bayar) TIDAK boleh diulang otomatis: bisa belanja dua kali.
+  const hit = {};
+  let sisa502 = 0;
+  const situs = http.createServer((req, res) => {
+    const k = `${req.method} ${req.url.split("?")[0]}`;
+    hit[k] = (hit[k] || 0) + 1;
+    req.resume();
+    if (req.url === "/hilang") { res.writeHead(404); return res.end("tidak ada"); }
+    if (req.method === "POST" || sisa502 > 0) { sisa502 -= 1; res.writeHead(502); return res.end("Bad gateway"); }
+    if (req.url.startsWith("/api/")) { res.writeHead(200, { "content-type": "application/json" }); return res.end('{"data":{"riercoins":7}}'); }
+    res.writeHead(200, { "content-type": "text/html" }); res.end("<html>ok</html>");
+  });
+  await new Promise((r) => situs.listen(0, "127.0.0.1", r));
+  const bot = new rb.RierBuxBot({
+    baseUrl: `http://127.0.0.1:${situs.address().port}`,
+    apiKey: "uji",
+    sessionPath: path.join(dir, "sesi-uji.json"),
+    actionCachePath: path.join(dir, "aksi-uji.json"),
+    readRetryDelaysMs: [1, 1, 1],
+  });
+
+  sisa502 = 2;
+  assert.strictEqual((await bot.fetchPageRsc("/topup/robux-instan")).status, 200, "502 sesaat harus pulih");
+  assert.strictEqual(hit["GET /topup/robux-instan"], 3);
+  sisa502 = 1;
+  assert.strictEqual((await bot.fetchJson("/api/roblox/check-username")).status, 200);
+  sisa502 = 1;
+  assert.strictEqual((await bot.getBalance()).riercoins, 7);
+
+  sisa502 = 99;
+  await assert.rejects(bot.fetchPageRsc("/mati"), /Gagal memuat halaman \/mati \(HTTP 502\)/);
+  assert.strictEqual(hit["GET /mati"], 4, "percobaan ulang harus ada batasnya");
+  sisa502 = 0;
+  await assert.rejects(bot.fetchPageRsc("/hilang"), /HTTP 404/);
+  assert.strictEqual(hit["GET /hilang"], 1, "404 bukan gangguan sesaat, jangan diulang");
+
+  await assert.rejects(bot.callServerAction("/orders/RB-UJI", "payWithBalanceAction", {}, { requireAuth: false }), /HTTP 502/);
+  assert.strictEqual(hit["POST /orders/RB-UJI"], 1, "pembayaran TIDAK boleh diulang otomatis");
+  assert.strictEqual((await bot.fetchJson("/api/tulis", { method: "POST", body: {} })).status, 502);
+  assert.strictEqual(hit["POST /api/tulis"], 1, "POST TIDAK boleh diulang otomatis");
+  situs.close();
+  console.log("✓ GET diulang saat 502 sesaat, POST checkout/bayar tetap sekali");
+
   fs.rmSync(dir,{recursive:true,force:true});
   console.log("\nSEMUA UJI LULUS");
 })().catch(e=>{ console.error("GAGAL:",e.message); process.exit(1); });
