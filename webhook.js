@@ -8,7 +8,6 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const chatAdmin = require("./chat-admin.js");
 
 /**
  * Batas tunggu satu panggilan ke Apps Script.
@@ -205,9 +204,9 @@ function parseOrderSpec(order) {
   // Interpretasi zone_id tergantung tipe produk
   if (zoneId) {
     if (type === "robux-instant") {
-      const [, password, kode] = zoneId.match(/^Password: ([^\r\n]*)(?:\r?\nBackup: ([\s\S]*))?$/) || [null, zoneId];
+      // Baris Backup tidak dipakai bot, tapi harus dikenali supaya tidak terbaca sebagai password.
+      const [, password] = zoneId.match(/^Password: ([^\r\n]*)(?:\r?\nBackup: [\s\S]*)?$/) || [null, zoneId];
       spec.robloxPassword = password;
-      spec.backupCodes = (kode || "").split(",").map((k) => k.trim()).filter(Boolean);
     } else if (type === "robux-5d") {
       // Bisa "qty:gamePassId" atau cuma angka (jika > 100000 dianggap gamePassId, selain itu qty)
       if (zoneId.includes(":")) {
@@ -738,7 +737,6 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
         await kurasHasilTertunda();
       } catch {}
       workerState.hasilTertunda = bacaHasilTertunda().length;
-      await chatAdmin.kirimChatAdmin(bot);
       // Kirim saldo/stock/jam buka ke Sheet HANYA saat berubah (atau maks tiap 5 menit) agar 99% poll read-only tanpa ScriptLock!
       const metaChanged =
         (workerState.lastSaldo && workerState.lastSaldo !== workerState.lastSentSaldo) ||
@@ -809,8 +807,6 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
         try {
           const spec = parseOrderSpec(order);
           const result = await bot.buyProduct(spec);
-          chatAdmin.antrekanChatAdmin(result.order, spec.backupCodes);
-          await chatAdmin.kirimChatAdmin(bot);
           let endingBal = null;
           try {
             const bAfter = await bot.getBalance();

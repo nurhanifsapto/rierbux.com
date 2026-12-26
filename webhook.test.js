@@ -384,16 +384,14 @@ const srv=http.createServer((req,res)=>{
   bridge3.close();
   console.log("✓ sync satu item: cek langsung ke RierBux, gangguan ≠ habis, Sheet ikut");
 
-  // 13) Robux Instan: password & backup code dibaca dari Zone ID, lalu setelah dibayar admin RierBux
-  //     dikabari di chat beserta nomor RB.
-  const akun = require("./chat-admin.js");
+  // 13) Robux Instan: password dibaca dari Zone ID, dan bot tidak mengirim chat ke admin RierBux.
   const orderInstan = { ref: "TRXOD-X#1", product_id: "Robux Instan", item_code: "robux-instan__2612", user_id: "ujiuser" };
-  const bacaZona = (zone_id) => { const s = w.parseOrderSpec({ ...orderInstan, zone_id }); return [s.robloxPassword, s.backupCodes]; };
-  assert.deepStrictEqual(bacaZona("Password: rahasia;123\nBackup: kode11aa, 1234 5678"), ["rahasia;123", ["kode11aa", "1234 5678"]]);
-  assert.deepStrictEqual(bacaZona("Password: 'a:b,c=1"), ["'a:b,c=1", []], "tanda baca password tetap utuh");
-  assert.deepStrictEqual(bacaZona("Password: 00123456"), ["00123456", []]);
-  assert.deepStrictEqual(bacaZona("passlama1"), ["passlama1", []], "isian manual tanpa label tetap jalan");
-  assert.strictEqual(bacaZona("")[0], undefined);
+  const bacaZona = (zone_id) => { const s = w.parseOrderSpec({ ...orderInstan, zone_id }); return s.robloxPassword; };
+  assert.deepStrictEqual(bacaZona("Password: rahasia;123\nBackup: kode11aa, 1234 5678"), "rahasia;123", "baris Backup tidak ikut jadi password");
+  assert.deepStrictEqual(bacaZona("Password: 'a:b,c=1"), "'a:b,c=1", "tanda baca password tetap utuh");
+  assert.deepStrictEqual(bacaZona("Password: 00123456"), "00123456");
+  assert.deepStrictEqual(bacaZona("passlama1"), "passlama1", "isian manual tanpa label tetap jalan");
+  assert.strictEqual(bacaZona(""), undefined);
   assert.strictEqual(w.parseOrderSpec({ item_code: "blox-fruits__354", user_id: "uji", zone_id: "2" }).quantity, 2, "produk lain tidak terpengaruh");
 
   // Payload checkout harus sama dengan form RierBux; field yang kurang ditolak "Validasi gagal".
@@ -408,32 +406,14 @@ const srv=http.createServer((req,res)=>{
   await assert.rejects(botInstan.buyProduct(w.parseOrderSpec({ ...orderInstan, zone_id: "Password: rahasia;123" })), /stop sebelum bayar/);
   assert.deepStrictEqual(aksi, [["checkoutInstantAction", { itemId: 2612, quantity: 1, expectedTotal: 28520, robloxUsername: "ujiuser", robloxUserId: 99, robloxDisplayName: "Uji User", robloxPassword: "rahasia;123" }]]);
 
+  // Jalur lengkap lewat webhook langsung: password sampai ke pembelian, tidak ada
+  // chat ke admin, dan tidak ada rahasia yang ikut ke jawaban maupun hasil di Sheet.
   const chat = [];
-  let chatMati = 1;
-  const botChat = { sendChatMessage: async (m) => { chat.push(m); if (chatMati-- > 0) throw new Error("HTTP 502"); return {}; } };
   const beliInstan = { type: "robux-instant", publicId: "RB-UJI123", itemName: "160 Robux", quantity: 1, roblox: { username: "ujiuser" } };
-  akun.antrekanChatAdmin({ ...beliInstan, type: "product" }, []);
-  await akun.kirimChatAdmin(botChat);
-  assert.strictEqual(chat.length, 0, "hanya Robux Instan yang perlu chat admin");
-  akun.antrekanChatAdmin(beliInstan, ["kode11aa", "kode22bb"]);
-  await akun.kirimChatAdmin(botChat);
-  await akun.kirimChatAdmin(botChat);
-  await akun.kirimChatAdmin(botChat);
-  assert.strictEqual(chat.length, 2, "gagal sekali lalu terkirim, tidak dikirim lagi");
-  assert.strictEqual(chat[0].clientNonce, chat[1].clientNonce, "nonce sama supaya percobaan ulang tidak menggandakan pesan");
-  for (const isi of ["RB-UJI123", "160 Robux", "ujiuser", "kode11aa", "kode22bb"]) assert.ok(chat[1].content.includes(isi), isi);
-  assert.ok(!chat[1].content.includes("rahasia"), "password tidak ikut ke chat");
-  akun.antrekanChatAdmin(beliInstan, []);
-  await akun.kirimChatAdmin(botChat);
-  assert.ok(chat[2].content.includes("RB-UJI123") && !/backup/i.test(chat[2].content), "tanpa backup code tetap mengabari admin");
-
-  // Jalur lengkap lewat webhook langsung: password sampai ke pembelian, chat terkirim, dan
-  // tidak ada rahasia yang ikut ke jawaban maupun hasil di Sheet.
   let specDibeli = null;
   const laporan = [];
-  chat.length = 0;
   const dashBeli = createDashboardServer(
-    { ...botChat, buyProduct: async (sp) => { specDibeli = sp; return { dryRun: false, order: beliInstan }; }, getBalance: async () => ({ riercoins: 1 }), getOrderStatus: async () => ({ paymentStatus: "paid", itemStatuses: ["pending"] }) },
+    { sendChatMessage: async (m) => { chat.push(m); return {}; }, buyProduct: async (sp) => { specDibeli = sp; return { dryRun: false, order: beliInstan }; }, getBalance: async () => ({ riercoins: 1 }), getOrderStatus: async () => ({ paymentStatus: "paid", itemStatuses: ["pending"] }) },
     { port: 0, host: "127.0.0.1", secret: "kunci", reportResultToSheet: async (x) => laporan.push(x) }
   );
   await new Promise((r) => dashBeli.server.listen(0, "127.0.0.1", r));
@@ -441,10 +421,10 @@ const srv=http.createServer((req,res)=>{
   const postBeli = (jalur, body) => fetch(urlBeli + jalur, { method: "POST", headers: { "content-type": "application/json", "x-api-key": "kunci" }, body: JSON.stringify(body) });
   const teksBeli = await (await postBeli("/webhook/order", { ...orderInstan, ref: "TRXOD-W#1", zone_id: "Password: rahasia;123\nBackup: kode11aa" })).text();
   assert.strictEqual(specDibeli.robloxPassword, "rahasia;123");
-  assert.ok(chat.length === 1 && chat[0].content.includes("kode11aa"));
+  assert.strictEqual(chat.length, 0, "pesanan tidak lagi dikabarkan ke chat admin RierBux");
   assert.ok(!/rahasia|kode11aa/.test(teksBeli + JSON.stringify(laporan)), "rahasia pembeli tidak boleh bocor ke jawaban/Sheet");
   dashBeli.server.close(); dashBeli.server.closeAllConnections();
-  console.log("✓ Robux Instan: password & backup code dari Zone ID, admin dikabari lewat chat, rahasia tidak bocor");
+  console.log("✓ Robux Instan: password dari Zone ID, tanpa chat ke admin, rahasia tidak bocor");
 
   fs.rmSync(dir,{recursive:true,force:true});
   console.log("\nSEMUA UJI LULUS");
