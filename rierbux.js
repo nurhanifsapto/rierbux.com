@@ -3052,22 +3052,37 @@ class RierBuxBot {
    * Kirim GIF/WebP animasi ke chat. Lampiran gambar RierBux hanya menerima PNG dan JPG; yang boleh
    * animasi adalah stiker (maks 1 MB). Jadi berkasnya dijadikan stiker pribadi, dikirim, lalu dihapus
    * dari daftar supaya batas 30 stiker tidak penuh. Pesan yang sudah terkirim tidak ikut hilang.
-   * Bergiliran, karena stiker barunya dikenali dari selisih daftar sebelum dan sesudah dibuat.
    */
   sendChatGif(opsi) {
-    const giliran = (this._antreanGif || Promise.resolve()).then(() => this._kirimGif(opsi));
-    this._antreanGif = giliran.catch(() => {});
+    return this._giliranStiker(() => this._kirimGif(opsi));
+  }
+
+  /** Simpan gambar ke "Stiker kamu" dan kembalikan stikernya. */
+  addPersonalSticker(opsi) {
+    return this._giliranStiker(() => this._buatStiker(opsi));
+  }
+
+  /** Bergiliran, karena stiker baru dikenali dari selisih daftar sebelum dan sesudah dibuat. */
+  _giliranStiker(kerja) {
+    const giliran = (this._antreanStiker || Promise.resolve()).then(kerja);
+    this._antreanStiker = giliran.catch(() => {});
     return giliran;
   }
 
-  async _kirimGif({ buffer, mimeType, width, height, replyToMessageId, clientNonce }) {
-    const ekstensi = { "image/gif": "gif", "image/webp": "webp" }[mimeType];
-    if (!ekstensi) throw new Error("Hanya GIF atau WebP yang bisa dikirim lewat tombol GIF.");
-    const { key } = await this.uploadFile({ route: "chat-sticker-images", filename: `gif.${ekstensi}`, mimeType, buffer });
+  async _buatStiker({ buffer, mimeType, width, height }) {
+    const ekstensi = { "image/gif": "gif", "image/webp": "webp", "image/png": "png", "image/jpeg": "jpg" }[mimeType];
+    if (!ekstensi) throw new Error("Stiker harus berupa PNG, JPG, GIF, atau WebP.");
+    const { key } = await this.uploadFile({ route: "chat-sticker-images", filename: `stiker.${ekstensi}`, mimeType, buffer });
     const lama = new Set((await this.getChatStickers()).map((s) => s.id));
-    await this.createPersonalStickers([{ key, width: Number(width) || 498, height: Number(height) || 498 }]);
+    await this.createPersonalStickers([{ key, width: Number(width) || 512, height: Number(height) || 512 }]);
     const stiker = (await this.getChatStickers()).find((s) => s.scope === "personal" && !lama.has(s.id));
-    if (!stiker) throw new Error("RierBux tidak membuat stiker dari GIF ini.");
+    if (!stiker) throw new Error("RierBux tidak membuat stiker dari berkas ini.");
+    return stiker;
+  }
+
+  async _kirimGif({ replyToMessageId, clientNonce, ...berkas }) {
+    if (!["image/gif", "image/webp"].includes(berkas.mimeType)) throw new Error("Hanya GIF atau WebP yang bisa dikirim lewat tombol GIF.");
+    const stiker = await this._buatStiker(berkas);
     try {
       return await this.sendChatMessage({ stickerId: stiker.id, replyToMessageId, clientNonce });
     } finally {

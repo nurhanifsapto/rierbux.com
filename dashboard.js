@@ -954,6 +954,23 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
         throw new Error(`Sticker action tidak dikenal: ${body.action}`);
       }
 
+      if (req.method === "GET" && pathname === "/api/chat/stickers") {
+        if (!checkAuth(req, res)) return;
+        return sendJson(res, 200, { ok: true, stickers: await bot.getChatStickers() });
+      }
+
+      if (req.method === "POST" && pathname === "/api/chat/stickers") {
+        const body = await readJsonBody(req, 2 * 1024 * 1024);
+        if (!checkAuth(req, res, body.secret)) return;
+        const sticker = await bot.addPersonalSticker({
+          buffer: Buffer.from(String(body.base64 || ""), "base64"),
+          mimeType: body.mimeType,
+          width: body.width,
+          height: body.height,
+        });
+        return sendJson(res, 200, { ok: true, sticker });
+      }
+
       // ── Chat Admin (Rier-chan) Endpoints ────────────────────────────────
       if (req.method === "GET" && pathname === "/api/chat/bootstrap") {
         if (!checkAuth(req, res)) return;
