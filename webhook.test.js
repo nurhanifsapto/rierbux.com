@@ -424,6 +424,20 @@ const srv=http.createServer((req,res)=>{
   assert.strictEqual(chat.length, 0, "pesanan tidak lagi dikabarkan ke chat admin RierBux");
   assert.ok(!/rahasia|kode11aa/.test(teksBeli + JSON.stringify(laporan)), "rahasia pembeli tidak boleh bocor ke jawaban/Sheet");
   dashBeli.server.close(); dashBeli.server.closeAllConnections();
+
+  // Upload gambar/GIF chat sampai 3 MB harus lolos; yang kebesaran dijawab JSON, bukan koneksi putus.
+  const dashUp = createDashboardServer({ uploadChatImage: async ({ buffer }) => ({ key: "k", byte: buffer.length }) }, { port: 0, host: "127.0.0.1", secret: "kunci" });
+  await new Promise((r) => dashUp.server.listen(0, "127.0.0.1", r));
+  const kirimBesar = async (jalur, byte) => {
+    const r = await fetch(`http://127.0.0.1:${dashUp.server.address().port}${jalur}`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": "kunci" }, body: JSON.stringify({ mimeType: "image/gif", base64: Buffer.alloc(byte, 1).toString("base64") }) });
+    return [r.status, await r.json()];
+  };
+  const tigaMB = 3 * 1024 * 1024;
+  assert.deepStrictEqual(await kirimBesar("/api/chat/upload", tigaMB), [200, { ok: true, attachment: { key: "k", byte: tigaMB } }]);
+  assert.deepStrictEqual(await kirimBesar("/api/chat/upload", 2 * tigaMB), [400, { ok: false, error: "Payload terlalu besar" }]);
+  assert.deepStrictEqual(await kirimBesar("/api/chat/send", tigaMB), [400, { ok: false, error: "Payload terlalu besar" }], "endpoint lain tetap dibatasi 1 MB");
+  dashUp.server.close(); dashUp.server.closeAllConnections();
+  console.log("✓ upload chat sampai 3 MB lolos, yang kebesaran dijawab dengan alasan");
   console.log("✓ Robux Instan: password dari Zone ID, tanpa chat ke admin, rahasia tidak bocor");
 
   fs.rmSync(dir,{recursive:true,force:true});

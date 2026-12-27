@@ -45,13 +45,18 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
     paymentMethods: null,
   };
 
-  const readJsonBody = (req) =>
+  // Yang melewati batas dibuang tanpa memutus koneksi. Kalau diputus, pemanggil hanya melihat
+  // HTTP 502 dari proxy dan alasannya hilang.
+  const readJsonBody = (req, maks = 1_000_000) =>
     new Promise((resolve, reject) => {
       let raw = "";
+      let kebesaran = false;
       req.on("data", (c) => {
+        if (kebesaran) return;
         raw += c;
-        if (raw.length > 1_000_000) {
-          req.destroy();
+        if (raw.length > maks) {
+          kebesaran = true;
+          raw = "";
           reject(new Error("Payload terlalu besar"));
         }
       });
