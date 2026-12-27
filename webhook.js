@@ -115,7 +115,8 @@ const SPECIAL_BRAND_NAMES = {
 };
 
 /**
- * Format nama BRAND yang rapi untuk GerbangAPI (tanpa tanda "-" slug) + info Join Server / Tanpa Join.
+ * Format nama BRAND yang rapi untuk GerbangAPI (tanpa tanda "-" slug) + info Join Server / Tanpa Join / Chat Admin
+ * (GerbangAPI membaca akhiran ini untuk tahu apakah pembeli perlu link private server).
  * Contoh:
  *   - fish-it (needsJoinServer: true)  → "Fish It! (Join Server)"
  *   - blox-fruits (needsJoinServer: false) → "Blox Fruits (Tanpa Join)"
@@ -134,15 +135,16 @@ function formatGerbangBrand(product) {
       .join(" ");
   }
   // Bersihkan kalau masih ada tag lama supaya tidak dobel
-  baseName = baseName.replace(/\s*\((?:Join Server|Tanpa Join)\)\s*$/i, "").trim();
+  baseName = baseName.replace(/\s*\((?:Join Server|Tanpa Join|Chat Admin)\)\s*$/i, "").trim();
   if (product?.needsJoinServer === true) return `${baseName} (Join Server)`;
   if (product?.needsJoinServer === false) return `${baseName} (Tanpa Join)`;
+  if (product?.caraKirim === "chat") return `${baseName} (Chat Admin)`;
   return baseName || slug;
 }
 
 function normalizeProductSlug(raw) {
   const s = String(raw || "")
-    .replace(/\s*\((?:Join Server|Tanpa Join)\)\s*$/i, "")
+    .replace(/\s*\((?:Join Server|Tanpa Join|Chat Admin)\)\s*$/i, "")
     .trim()
     .toLowerCase();
   if (!s) return "";
@@ -387,12 +389,15 @@ async function cekItemKatalog(bot, code) {
   const terakhir = uploadCatalogToSheet.terakhir;
   const lama = terakhir?.catalog.products?.find((p) => p.slug === slug);
   if (lama) {
-    if (typeof produk.needsJoinServer !== "boolean") produk.needsJoinServer = lama.needsJoinServer;
+    if (typeof produk.needsJoinServer !== "boolean" && !produk.caraKirim) {
+      produk.needsJoinServer = lama.needsJoinServer;
+      produk.caraKirim = lama.caraKirim;
+    }
     terakhir.catalog = {
       ...terakhir.catalog,
       ...(slug === "robux-transfer" && stock ? { stock } : {}),
       products: terakhir.catalog.products.map((p) =>
-        p === lama ? { ...p, needsJoinServer: produk.needsJoinServer, items: produk.items } : p
+        p === lama ? { ...p, needsJoinServer: produk.needsJoinServer, caraKirim: produk.caraKirim, items: produk.items } : p
       ),
     };
   }

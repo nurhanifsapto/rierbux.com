@@ -2143,14 +2143,14 @@ function renderGameServersTable() {
     return;
   }
   tb.innerHTML = list.map((s, i) => {
-    const modeBadge = s.needsJoinServer
+    const modeBadge = s.needsJoinServer !== false
       ? '<span class="pill warn">Perlu Join Server</span>'
       : '<span class="pill ok">Tanpa Join Server</span>';
     const gameLinkHtml = s.gameUrl
       ? '<div class="btn-row"><a class="btn-pill sm" target="_blank" href="' + esc(s.gameUrl) + '">Buka ↗</a><button class="btn-pill sm" onclick="copyText(\\'' + esc(s.gameUrl).replace(/'/g, "") + '\\',\\'Link Game\\')">Salin</button></div>'
       : '-';
     let psHtml = '';
-    if (!s.needsJoinServer) {
+    if (s.needsJoinServer === false) {
       psHtml = '<span class="muted">Gift langsung tanpa PS</span>';
     } else {
       if (s.gamePrivateServerUrl) {

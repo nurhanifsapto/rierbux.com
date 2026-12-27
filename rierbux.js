@@ -1678,6 +1678,7 @@ class RierBuxBot {
       name: cleanProductDisplayName(clean, productName),
       isTopup,
       needsJoinServer: isTopup ? false : detectNeedsJoinServerFromRsc(rsc),
+      caraKirim: isTopup ? null : detectCaraKirimFromRsc(rsc),
       source: "rsc",
       variations,
       allItems,
@@ -2934,8 +2935,9 @@ class RierBuxBot {
       name: s.name || "",
       thumbnailPath: s.thumbnailPath || s.imagePath || null,
       thumbnailUrl: toUploadUrl(s.thumbnailPath || s.imagePath),
-      passiveDelivery: s.passiveDelivery ?? "none",
-      needsJoinServer: (s.passiveDelivery ?? "none") === "none",
+      // Sejak Des 2026 RierBux mengirim `needsJoin`; `passiveDelivery` bentuk lamanya. Tanpa keduanya
+      // jawabannya null (tidak tahu), jangan ditebak "harus join".
+      needsJoinServer: typeof s.needsJoin === "boolean" ? s.needsJoin : s.passiveDelivery ? s.passiveDelivery === "none" : null,
       gameUrl: s.gameUrl || null,
       gamePrivateServerUrl: s.gamePrivateServerUrl || null,
       gamePrivateServerCode: s.gamePrivateServerCode || null,
@@ -3126,11 +3128,26 @@ function cleanProductDisplayName(slug, rawName) {
     .join(" ");
 }
 
-function detectNeedsJoinServerFromRsc(rsc) {
+/**
+ * Cara item game sampai ke pembeli, dari langkah-langkah di halaman produk:
+ *   "join"   → pembeli masuk ke private server
+ *   "tunggu" → admin langsung mengirim, pembeli tinggal tunggu
+ *   "chat"   → pemilik pesanan chat admin dulu dari halaman pesanan
+ */
+function detectCaraKirimFromRsc(rsc) {
   if (!rsc) return null;
-  if (rsc.includes('"Join server"')) return true;
-  if (rsc.includes('"Tinggal tunggu"')) return false;
+  if (rsc.includes('"Join server"')) return "join";
+  if (rsc.includes('"Tinggal tunggu"')) return "tunggu";
+  if (rsc.includes('"Chat admin"')) return "chat";
   return null;
+}
+
+function needsJoinDariCaraKirim(cara) {
+  return cara === "join" ? true : cara === "tunggu" ? false : null;
+}
+
+function detectNeedsJoinServerFromRsc(rsc) {
+  return needsJoinDariCaraKirim(detectCaraKirimFromRsc(rsc));
 }
 
 function extractOrderPublicId(str) {
@@ -3140,7 +3157,43 @@ function extractOrderPublicId(str) {
 }
 
 // ─── Catalog Sync ────────────────────────────────────────────────────────────
-const _joinServerCache = { map: new Map(), at: 0 };
+const CARA_KIRIM_TTL_MS = 6 * 60 * 60_000;
+const _caraKirimCache = { map: new Map(), at: 0 };
+
+/**
+ * Cara kirim tiap game, dibaca dari halaman produknya (batch 15) dan disimpan 6 jam.
+ * Halaman yang gagal dibaca memakai nilai terakhir, lalu /game-servers (khusus Membership). Daftar itu
+ * hanya cadangan: ia tidak membedakan "chat admin" dan untuk beberapa game berbeda dengan halamannya.
+ */
+async function bacaCaraKirim(bot, slugs, sudahTerbaca = new Map()) {
+  const lama = _caraKirimCache.map;
+  const segar = Date.now() - _caraKirimCache.at < CARA_KIRIM_TTL_MS;
+  const hasil = new Map([...(segar ? lama : []), ...sudahTerbaca]);
+  const antre = slugs.filter((s) => !hasil.has(s));
+  for (let i = 0; i < antre.length; i += 15) {
+    await Promise.all(
+      antre.slice(i, i + 15).map(async (slug) => {
+        try {
+          const { rsc } = await bot.fetchPageFlight(`/products/${slug}`, { requireAuth: false });
+          const cara = detectCaraKirimFromRsc(rsc);
+          if (cara) hasil.set(slug, cara);
+        } catch {}
+      })
+    );
+  }
+  _caraKirimCache.map = new Map([...lama, ...hasil]);
+  if (!segar) _caraKirimCache.at = Date.now();
+
+  for (const s of slugs) if (!hasil.has(s) && lama.has(s)) hasil.set(s, lama.get(s));
+  if (slugs.some((s) => !hasil.has(s)) && bot.jar.size() > 0) {
+    try {
+      for (const g of (await bot.getGameServers()).servers) {
+        if (slugs.includes(g.slug) && !hasil.has(g.slug) && typeof g.needsJoinServer === "boolean") hasil.set(g.slug, g.needsJoinServer ? "join" : "tunggu");
+      }
+    } catch {}
+  }
+  return hasil;
+}
 
 function mapHandlerId(raw) {
   const h = String(raw || "").trim().toLowerCase();
@@ -3233,6 +3286,7 @@ async function ambilProdukKatalog(bot, slug) {
   let items = [];
   let name = null;
   let needsJoinServer = null;
+  let caraKirim = null;
   if (slug === "private-server") {
     items = itemPrivateServer(await bot.getPopularPrivateServers(), stockByHandler);
   } else if (slug === "limited") {
@@ -3245,6 +3299,7 @@ async function ambilProdukKatalog(bot, slug) {
     ]);
     name = d.name;
     if (!topup && typeof d.needsJoinServer === "boolean") needsJoinServer = d.needsJoinServer;
+    if (!topup) caraKirim = d.caraKirim || null;
     if (v1.length > 0) {
       items = v1;
     } else {
@@ -3255,7 +3310,7 @@ async function ambilProdukKatalog(bot, slug) {
   if (items.length === 0) {
     throw Object.assign(new Error(`Daftar item '${slug}' tidak terbaca dari RierBux, coba lagi sebentar.`), { code: "ITEM_KOSONG" });
   }
-  return { slug, name: cleanProductDisplayName(slug, name), needsJoinServer, items, stock };
+  return { slug, name: cleanProductDisplayName(slug, name), needsJoinServer, caraKirim, items, stock };
 }
 
 async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers = true, includeLimiteds = true } = {}) {
@@ -3276,23 +3331,7 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
 
   let allItems = [];
   let source = "rsc";
-  const joinMap = new Map();
-  // Pakai cache join-server (TTL 6 jam) agar diff-check tiap 10 menit cuma ~2-3 detik!
-  if (Date.now() - _joinServerCache.at < 6 * 60 * 60_000) {
-    for (const [k, v] of _joinServerCache.map.entries()) joinMap.set(k, v);
-  }
-
-  // Fast path #1: jika akun punya Membership dan cache kosong, /game-servers langsung kasih status join server semua game dalam 1 request!
-  if (joinMap.size === 0 && bot.jar.size() > 0) {
-    try {
-      const gs = await bot.getGameServers();
-      for (const s of gs.servers || []) {
-        if (s.slug && typeof s.needsJoinServer === "boolean") {
-          joinMap.set(s.slug, s.needsJoinServer);
-        }
-      }
-    } catch {}
-  }
+  const caraTerbaca = new Map();
 
   // Jika ada API Key resmi, kita dapet SELURUH item, harga, & status available 1:1 dari /api/v1/products hanya dalam ~2 detik!
   if (bot.apiKey) {
@@ -3326,7 +3365,7 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
           batch.map(async (p) => {
             try {
               const d = await bot.getProductDetail(p.slug);
-              if (typeof d.needsJoinServer === "boolean") joinMap.set(p.slug, d.needsJoinServer);
+              if (d.caraKirim) caraTerbaca.set(p.slug, d.caraKirim);
               d.allItems.forEach((it) =>
                 allItems.push({ ...it, product: { slug: p.slug, name: cleanProductDisplayName(p.slug, p.name || d.name) }, deliveryMethod: it.handler || "gift-in-game" })
               );
@@ -3372,32 +3411,15 @@ async function syncCatalog(bot, { fetchAllDetails = true, includePrivateServers 
     bySlug.get(slug).items.push(it);
   }
 
-  // Fast path #2: cek status Join Server vs Tanpa Join via RSC Flight (publik, batch 15 ~4 detik untuk game yang belum di-cache)
-  const missingJoinSlugs = [...bySlug.keys()].filter(
-    (s) => !SPECIAL_PRODUCT_NAMES[s] && s !== "unknown" && !joinMap.has(s) && (bySlug.get(s).items || []).length > 0
+  const caraKirim = await bacaCaraKirim(
+    bot,
+    [...bySlug.keys()].filter((s) => !SPECIAL_PRODUCT_NAMES[s] && s !== "unknown" && bySlug.get(s).items.length > 0),
+    caraTerbaca
   );
-  if (missingJoinSlugs.length > 0) {
-    for (let i = 0; i < missingJoinSlugs.length; i += 15) {
-      const batch = missingJoinSlugs.slice(i, i + 15);
-      await Promise.all(
-        batch.map(async (slug) => {
-          try {
-            const { rsc } = await bot.fetchPageFlight(`/products/${slug}`, { requireAuth: false });
-            const needs = detectNeedsJoinServerFromRsc(rsc);
-            if (typeof needs === "boolean") joinMap.set(slug, needs);
-          } catch {}
-        })
-      );
-    }
-  }
-  if (joinMap.size > 0) {
-    _joinServerCache.map = new Map(joinMap);
-    _joinServerCache.at = Date.now();
-  }
-
   for (const [slug, prod] of bySlug.entries()) {
     prod.name = cleanProductDisplayName(slug, prod.name);
-    prod.needsJoinServer = SPECIAL_PRODUCT_NAMES[slug] ? null : (joinMap.has(slug) ? joinMap.get(slug) : null);
+    prod.caraKirim = SPECIAL_PRODUCT_NAMES[slug] ? null : caraKirim.get(slug) ?? null;
+    prod.needsJoinServer = needsJoinDariCaraKirim(prod.caraKirim);
   }
 
   const availableItemsCount = allItems.filter((it) => it.available !== false && (it.stock === null || it.stock === undefined || Number(it.stock) > 0 || it.isPreorder)).length;
@@ -4691,6 +4713,8 @@ module.exports = {
   ambilProdukKatalog,
   cleanProductDisplayName,
   detectNeedsJoinServerFromRsc,
+  detectCaraKirimFromRsc,
+  bacaCaraKirim,
   parseContactSchedule,
   buildStoreHoursSummary,
   formatPurchaseBlock,

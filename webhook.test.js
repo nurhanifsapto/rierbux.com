@@ -70,6 +70,9 @@ const srv=http.createServer((req,res)=>{
   assert.strictEqual(w.formatGerbangBrand({ slug: "robux-transfer", name: "robux-transfer", needsJoinServer: null }), "Robux Transfer");
   assert.strictEqual(w.formatGerbangBrand({ slug: "private-server", name: "private-server", needsJoinServer: null }), "Private Server");
   assert.strictEqual(w.formatGerbangBrand({ slug: "drag-drive-simulator", name: "drag-drive-simulator", needsJoinServer: true }), "Drag Drive Simulator (Join Server)");
+  assert.strictEqual(w.formatGerbangBrand({ slug: "sols-rng", name: "Sol's RNG", needsJoinServer: null, caraKirim: "chat" }), "Sol's RNG (Chat Admin)");
+  assert.strictEqual(w.formatGerbangBrand({ slug: "blox-fruits", name: "Blox Fruits (Chat Admin)", needsJoinServer: false }), "Blox Fruits (Tanpa Join)");
+  assert.strictEqual(w.parseOrderSpec({ product_id: "Steal an Egg (Chat Admin)", item_code: "55", user_id: "vocblanja" }).slug, "steal-an-egg");
 
   const sp1 = w.parseOrderSpec({ product_id: "Drag Drive Simulator (Join Server)", item_code: "drag-drive-simulator__1570", user_id: "vocblanja" });
   assert.strictEqual(sp1.type, "product");
@@ -528,6 +531,32 @@ const srv=http.createServer((req,res)=>{
   console.log("✓ GIF dikirim sebagai stiker sementara, bergiliran, dan alasan penolakan terbaca");
   console.log("✓ upload chat sampai 3 MB lolos, yang kebesaran dijawab dengan alasan");
   console.log("✓ Robux Instan: password dari Zone ID, tanpa chat ke admin, rahasia tidak bocor");
+
+  // Cara kirim dibaca dari langkah di halaman produk; /game-servers hanya cadangan karena tidak
+  // membedakan "Chat admin" dan kadang beda dengan halamannya (Des 2026: passiveDelivery jadi needsJoin).
+  const langkah = (judul) => `["$","p",null,{"className":"font-semibold","children":"Bayar"}],["$","p",null,{"className":"font-semibold","children":"${judul}"}]`;
+  assert.deepStrictEqual(["Join server", "Tinggal tunggu", "Chat admin", "Lainnya"].map((j) => rb.detectCaraKirimFromRsc(langkah(j))), ["join", "tunggu", "chat", null]);
+  assert.deepStrictEqual(["Join server", "Tinggal tunggu", "Chat admin"].map((j) => rb.detectNeedsJoinServerFromRsc(langkah(j))), [true, false, null]);
+
+  const server = (slug, x) => ({ id: 1, name: slug, slug, thumbnailPath: null, gameUrl: null, gamePrivateServerUrl: null, gamePrivateServerCode: null, ...x });
+  const halamanServer = JSON.stringify({ products: [server("fish-it", { needsJoin: true }), server("blox-fruits", { needsJoin: false }), server("lama", { passiveDelivery: "gift" }), server("tanpa-field", {}), server("halaman-rusak", { needsJoin: false })] });
+  const isiHalaman = { "fish-it": langkah("Tinggal tunggu"), "blox-fruits": langkah("Tinggal tunggu"), "sols-rng": langkah("Chat admin") };
+  const botCara = Object.assign(new rb.RierBuxBot({ sessionPath: path.join(dir, "sesi-cara.json"), actionCachePath: path.join(dir, "aksi-cara.json") }), {
+    fetchPageRsc: async () => ({ rsc: halamanServer }),
+    fetchPageFlight: async (p) => { const h = isiHalaman[p.split("/").pop()]; if (!h) throw new Error("502"); return { rsc: h }; },
+  });
+  assert.deepStrictEqual((await botCara.getGameServers()).servers.map((s) => s.needsJoinServer), [true, false, false, null, false]);
+  botCara.jar.size = () => 1;
+  const baca = async () => Object.fromEntries(await rb.bacaCaraKirim(botCara, ["fish-it", "blox-fruits", "sols-rng", "halaman-rusak"]));
+  assert.deepStrictEqual(await baca(), { "fish-it": "tunggu", "blox-fruits": "tunggu", "sols-rng": "chat", "halaman-rusak": "tunggu" }, "halaman produk menang atas /game-servers");
+  isiHalaman["halaman-rusak"] = langkah("Chat admin");
+  assert.strictEqual((await baca())["halaman-rusak"], "chat", "tebakan dari /game-servers tidak ikut tersimpan");
+  const jamAsli = Date.now;
+  Date.now = () => jamAsli() + 7 * 60 * 60_000;
+  isiHalaman["fish-it"] = langkah("Join server"); delete isiHalaman["sols-rng"];
+  const besok = await baca().finally(() => { Date.now = jamAsli; });
+  assert.deepStrictEqual([besok["fish-it"], besok["sols-rng"]], ["join", "chat"], "dibaca ulang tiap 6 jam; yang gagal memakai nilai terakhir");
+  console.log("✓ cara kirim (join / tinggal tunggu / chat admin) mengikuti halaman produk RierBux");
 
   fs.rmSync(dir,{recursive:true,force:true});
   console.log("\nSEMUA UJI LULUS");
