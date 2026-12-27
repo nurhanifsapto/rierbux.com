@@ -2717,7 +2717,7 @@ class RierBuxBot {
         files: [{ name: filename, size: buffer.length, type: mimeType }],
       }),
     });
-    if (!presign.ok || !presign.json) throw new Error(`Gagal presign upload gambar (HTTP ${presign.status})`);
+    if (!presign.ok || !presign.json) throw new Error(alasanUploadDitolak(presign));
     const first = (presign.json.files || presign.json.data?.files || [])[0];
     if (!first?.signedUrl) throw new Error("Response presign upload tidak berisi signedUrl.");
     const key = first.file?.objectInfo?.key || first.objectInfo?.key || first.key;
@@ -2765,7 +2765,7 @@ class RierBuxBot {
         files: [{ name: filename, size: buffer.length, type: mimeType }],
       }),
     });
-    if (!presign.ok || !presign.json) throw new Error(`Gagal presign upload (HTTP ${presign.status})`);
+    if (!presign.ok || !presign.json) throw new Error(alasanUploadDitolak(presign));
     const first = (presign.json.files || presign.json.data?.files || [])[0];
     if (!first?.signedUrl) throw new Error("Response presign tidak berisi signedUrl.");
     const key = first.file?.objectInfo?.key || first.objectInfo?.key || first.key;
@@ -3048,11 +3048,46 @@ class RierBuxBot {
     return res.data;
   }
 
+  /**
+   * Kirim GIF/WebP animasi ke chat. Lampiran gambar RierBux hanya menerima PNG dan JPG; yang boleh
+   * animasi adalah stiker (maks 1 MB). Jadi berkasnya dijadikan stiker pribadi, dikirim, lalu dihapus
+   * dari daftar supaya batas 30 stiker tidak penuh. Pesan yang sudah terkirim tidak ikut hilang.
+   * Bergiliran, karena stiker barunya dikenali dari selisih daftar sebelum dan sesudah dibuat.
+   */
+  sendChatGif(opsi) {
+    const giliran = (this._antreanGif || Promise.resolve()).then(() => this._kirimGif(opsi));
+    this._antreanGif = giliran.catch(() => {});
+    return giliran;
+  }
+
+  async _kirimGif({ buffer, mimeType, width, height, replyToMessageId, clientNonce }) {
+    const ekstensi = { "image/gif": "gif", "image/webp": "webp" }[mimeType];
+    if (!ekstensi) throw new Error("Hanya GIF atau WebP yang bisa dikirim lewat tombol GIF.");
+    const { key } = await this.uploadFile({ route: "chat-sticker-images", filename: `gif.${ekstensi}`, mimeType, buffer });
+    const lama = new Set((await this.getChatStickers()).map((s) => s.id));
+    await this.createPersonalStickers([{ key, width: Number(width) || 498, height: Number(height) || 498 }]);
+    const stiker = (await this.getChatStickers()).find((s) => s.scope === "personal" && !lama.has(s.id));
+    if (!stiker) throw new Error("RierBux tidak membuat stiker dari GIF ini.");
+    try {
+      return await this.sendChatMessage({ stickerId: stiker.id, replyToMessageId, clientNonce });
+    } finally {
+      await this.deletePersonalSticker(stiker.id).catch((err) => console.error(`⚠️  [CHAT GIF] Stiker #${stiker.id} gagal dihapus: ${err.message}`));
+    }
+  }
+
   async deletePersonalSticker(id) {
     const res = await this.callServerAction("/chat", "deletePersonalStickerAction", { id: Number(id) });
     if (res.data?.serverError) throw new Error(res.data.serverError);
     return res.data;
   }
+}
+
+/** Alasan RierBux menolak permintaan upload, supaya tidak hanya terbaca "HTTP 400". */
+function alasanUploadDitolak({ status, json }) {
+  const { type, message } = json?.error || {};
+  if (type === "invalid_file_type") return "RierBux menolak tipe berkas ini. Gambar chat hanya boleh PNG atau JPG.";
+  if (type === "file_too_large") return "Berkas terlalu besar untuk RierBux.";
+  return `Upload ditolak RierBux (HTTP ${status})${message ? `: ${message}` : ""}`;
 }
 
 const SPECIAL_PRODUCT_NAMES = {

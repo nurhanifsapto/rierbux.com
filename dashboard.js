@@ -1091,6 +1091,21 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
         return sendJson(res, 200, { ok: true, attachment: uploaded });
       }
 
+      if (req.method === "POST" && pathname === "/api/chat/gif") {
+        const body = await readJsonBody(req, 2 * 1024 * 1024);
+        if (!checkAuth(req, res, body.secret)) return;
+        const msg = await bot.sendChatGif({
+          buffer: Buffer.from(String(body.base64 || ""), "base64"),
+          mimeType: body.mimeType,
+          width: body.width,
+          height: body.height,
+          replyToMessageId: body.replyToMessageId,
+          clientNonce: body.clientNonce,
+        });
+        pushLog("info", "💬 [CHAT] GIF terkirim ke Rier-chan");
+        return sendJson(res, 200, { ok: true, message: msg });
+      }
+
       if (req.method === "POST" && pathname === "/api/chat/read") {
         const body = await readJsonBody(req);
         if (!checkAuth(req, res, body.secret)) return;

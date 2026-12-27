@@ -437,6 +437,38 @@ const srv=http.createServer((req,res)=>{
   assert.deepStrictEqual(await kirimBesar("/api/chat/upload", 2 * tigaMB), [400, { ok: false, error: "Payload terlalu besar" }]);
   assert.deepStrictEqual(await kirimBesar("/api/chat/send", tigaMB), [400, { ok: false, error: "Payload terlalu besar" }], "endpoint lain tetap dibatasi 1 MB");
   dashUp.server.close(); dashUp.server.closeAllConnections();
+
+  // GIF dikirim sebagai stiker: upload → buat → kirim → hapus dari daftar, dan bergiliran.
+  const jejak = [];
+  let daftarStiker = [{ id: 1, scope: "global" }, { id: 5, scope: "personal" }], idStiker = 10, kirimGagal = false;
+  const botGif = Object.assign(new rb.RierBuxBot({ sessionPath: path.join(dir, "sesi-gif.json"), actionCachePath: path.join(dir, "aksi-gif.json") }), {
+    uploadFile: async (f) => { jejak.push(`upload:${f.route}:${f.filename}`); return { key: "k" + f.buffer.length }; },
+    getChatStickers: async () => daftarStiker,
+    createPersonalStickers: async ([s]) => { jejak.push("buat:" + s.key); daftarStiker = [{ id: ++idStiker, scope: "personal" }, ...daftarStiker]; },
+    sendChatMessage: async (m) => { jejak.push(`kirim:${m.stickerId}:${m.replyToMessageId}`); if (kirimGagal) throw new Error("ditolak"); return { id: 900 + m.stickerId }; },
+    deletePersonalSticker: async (id) => { jejak.push("hapus:" + id); daftarStiker = daftarStiker.filter((s) => s.id !== id); },
+  });
+  const dashGif = createDashboardServer(botGif, { port: 0, host: "127.0.0.1", secret: "kunci" });
+  await new Promise((r) => dashGif.server.listen(0, "127.0.0.1", r));
+  const kirimGif = async (isi, key = "kunci") => {
+    const r = await fetch(`http://127.0.0.1:${dashGif.server.address().port}/api/chat/gif`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": key }, body: JSON.stringify(isi) });
+    return [r.status, await r.json()];
+  };
+  const isiGif = (n) => ({ base64: Buffer.alloc(n, 1).toString("base64"), mimeType: "image/webp", width: 10, height: 20, replyToMessageId: 7 });
+  const duaGif = await Promise.all([kirimGif(isiGif(1)), kirimGif(isiGif(1024 * 1024))]);
+  assert.deepStrictEqual(duaGif.map(([st, j]) => [st, j.ok]), [[200, true], [200, true]]);
+  assert.deepStrictEqual(jejak.map((j) => j.split(":")[0]), ["upload", "buat", "kirim", "hapus", "upload", "buat", "kirim", "hapus"], "dua operator bersamaan tidak saling silang");
+  assert.ok(jejak.includes("upload:chat-sticker-images:gif.webp") && jejak.includes("kirim:11:7"));
+  kirimGagal = true;
+  assert.deepStrictEqual(await kirimGif(isiGif(1)), [400, { ok: false, error: "ditolak" }]);
+  assert.deepStrictEqual(daftarStiker.map((s) => s.id), [5, 1].reverse(), "stiker sementara selalu dihapus, stiker milik pengguna tetap ada");
+  assert.strictEqual((await kirimGif({ ...isiGif(1), mimeType: "image/png" }))[0], 400);
+  assert.strictEqual((await kirimGif(isiGif(1), "salah"))[0], 401);
+  dashGif.server.close(); dashGif.server.closeAllConnections();
+  // Alasan penolakan RierBux sampai ke layar.
+  const botTolak = Object.assign(new rb.RierBuxBot({ sessionPath: path.join(dir, "sesi-tolak.json"), actionCachePath: path.join(dir, "aksi-tolak.json") }), { fetchJson: async () => ({ ok: false, status: 400, json: { error: { type: "invalid_file_type" } } }) });
+  await assert.rejects(botTolak.uploadChatImage({ mimeType: "image/gif", buffer: Buffer.from("x") }), /hanya boleh PNG atau JPG/);
+  console.log("✓ GIF dikirim sebagai stiker sementara, bergiliran, dan alasan penolakan terbaca");
   console.log("✓ upload chat sampai 3 MB lolos, yang kebesaran dijawab dengan alasan");
   console.log("✓ Robux Instan: password dari Zone ID, tanpa chat ke admin, rahasia tidak bocor");
 
