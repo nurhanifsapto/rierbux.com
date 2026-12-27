@@ -3252,7 +3252,9 @@ async function ambilProdukKatalog(bot, slug) {
       terapkanStokHandler(items, stockByHandler);
     }
   }
-  if (items.length === 0) throw new Error(`Daftar item '${slug}' tidak terbaca dari RierBux, coba lagi sebentar.`);
+  if (items.length === 0) {
+    throw Object.assign(new Error(`Daftar item '${slug}' tidak terbaca dari RierBux, coba lagi sebentar.`), { code: "ITEM_KOSONG" });
+  }
   return { slug, name: cleanProductDisplayName(slug, name), needsJoinServer, items, stock };
 }
 

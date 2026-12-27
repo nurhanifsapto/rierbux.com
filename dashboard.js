@@ -1252,6 +1252,15 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
         return sendJson(res, 200, { ok: true, item });
       }
 
+      // Dipakai GerbangAPI untuk mengosongkan stok produk yang habis/nonaktif di RierBux.
+      if (req.method === "POST" && pathname === "/api/items-status") {
+        const body = await readJsonBody(req);
+        if (!checkAuth(req, res, body.secret)) return;
+        if (!Array.isArray(body.codes) || !body.codes.length || body.codes.length > 500) throw new Error("codes wajib berisi 1 sampai 500 kode item.");
+        const { statusItemKatalog } = require("./webhook.js");
+        return sendJson(res, 200, { ok: true, ...(await statusItemKatalog(bot, body.codes)) });
+      }
+
       if (req.method === "GET" && pathname === "/api/webhook/ping") {
         if (!checkAuth(req, res)) return;
         const { callSheetBridge } = require("./webhook.js");

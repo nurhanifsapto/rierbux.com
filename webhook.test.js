@@ -384,6 +384,51 @@ const srv=http.createServer((req,res)=>{
   bridge3.close();
   console.log("✓ sync satu item: cek langsung ke RierBux, gangguan ≠ habis, Sheet ikut");
 
+  // 12b) Status banyak item: hanya jawaban pasti yang boleh mengosongkan stok toko.
+  const status = (bot, codes) => { w.cekItemKatalog.lupakan(); return w.statusItemKatalog(bot, codes); };
+  const daftarGame = (ubah = []) => [...Array.from({ length: 60 }, (_, i) => ({ slug: `game-${i}`, isActive: true })), ...ubah];
+  const kodeBF = ["blox-fruits__354", "blox-fruits__356", "blox-fruits__999"];
+  halaman = 0;
+  assert.deepStrictEqual(await status(botItem([venom({ stock: 0 , available: false, unavailableReason: "Stok habis" }), gas]), kodeBF), {
+    items: [
+      { code: kodeBF[0], available: false, reason: "Stok habis" },
+      { code: kodeBF[1], available: true, reason: null },
+      { code: kodeBF[2], available: false, reason: "Item sudah tidak ada di RierBux" },
+    ],
+    unknown: [],
+  });
+  assert.strictEqual(halaman, 1, "item segame cukup satu kali buka halaman");
+  for (const [nama, daftar, nonaktif] of [
+    ["hilang dari daftar", async () => daftarGame(), true],
+    ["isActive=false", async () => daftarGame([{ slug: "blox-fruits", isActive: false }]), true],
+    ["masih aktif", async () => daftarGame([{ slug: "blox-fruits", isActive: true }]), false],
+    ["daftar tidak lengkap", async () => [{ slug: "x", isActive: true }], false],
+    ["daftar cadangan", async () => daftarGame().map(({ slug }) => ({ slug })), false],
+    ["daftar gagal dibaca", async () => { throw new Error("mati"); }, false],
+  ]) {
+    const h = await status({ ...botItem([]), getStoreProductsList: daftar }, kodeBF);
+    assert.deepStrictEqual([h.items.length, h.unknown.length], nonaktif ? [3, 0] : [0, 3], nama);
+    assert(h.items.every((x) => !x.available && x.reason === "Game nonaktif di RierBux"), nama);
+  }
+  const rusak = await status({ ...botItem(new Error("HTTP 502")), getStoreProductsList: async () => daftarGame() }, kodeBF);
+  assert.deepStrictEqual([rusak.items.length, rusak.unknown.length], [0, 3], "gangguan bukan habis");
+  const topupKosong = await status({ ...botItem([]), getStoreProductsList: async () => daftarGame() }, ["robux-instan__1"]);
+  assert.strictEqual(topupKosong.unknown.length, 1, "topup tidak ada di daftar game");
+  assert.strictEqual((await status(botItem([gas]), ["private-server__12345"])).unknown.length, 1);
+  await assert.rejects(status(botItem([venom()], { stock: null }), kodeBF), /Status layanan/);
+  {
+    w.cekItemKatalog.lupakan();
+    const d = createDashboardServer(botItem([venom(), gas]), { port: 0, host: "127.0.0.1", secret: "kunci" });
+    await new Promise((r) => d.server.listen(0, "127.0.0.1", r));
+    const kirim = (codes, key) => fetch(`http://127.0.0.1:${d.server.address().port}/api/items-status`, { method: "POST", headers: { "content-type": "application/json", "x-api-key": key }, body: JSON.stringify({ codes }) });
+    assert.strictEqual((await kirim(kodeBF, "salah")).status, 401);
+    assert.strictEqual((await kirim([], "kunci")).status, 400);
+    const j = await (await kirim(kodeBF, "kunci")).json();
+    assert.deepStrictEqual([j.ok, j.items.length], [true, 3]);
+    d.server.close(); d.server.closeAllConnections();
+  }
+  console.log("✓ status banyak item: habis/nonaktif pasti, gangguan masuk unknown");
+
   // 13) Robux Instan: password dibaca dari Zone ID, dan bot tidak mengirim chat ke admin RierBux.
   const orderInstan = { ref: "TRXOD-X#1", product_id: "Robux Instan", item_code: "robux-instan__2612", user_id: "ujiuser" };
   const bacaZona = (zone_id) => { const s = w.parseOrderSpec({ ...orderInstan, zone_id }); return s.robloxPassword; };

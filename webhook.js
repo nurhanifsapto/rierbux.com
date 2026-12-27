@@ -368,6 +368,7 @@ async function sinkronKatalogCepat(workerState, now = Date.now()) {
  */
 const PRODUK_SEGAR_MS = 15_000; // sync massal: item sebrand berbagi satu kali buka halaman
 const produkSegar = new Map();
+const ITEM_HILANG = "Item sudah tidak ada di RierBux";
 
 async function cekItemKatalog(bot, code) {
   const kode = String(code || "").trim();
@@ -402,10 +403,68 @@ async function cekItemKatalog(bot, code) {
   return {
     code: kode,
     available: false,
-    reason: it ? it.unavailableReason || "Stok habis" : "Item sudah tidak ada di RierBux",
+    reason: it ? it.unavailableReason || "Stok habis" : ITEM_HILANG,
   };
 }
 cekItemKatalog.lupakan = () => produkSegar.clear();
+
+/**
+ * Status banyak item sekaligus, dipakai GerbangAPI untuk mengosongkan stok toko. Karena akibatnya
+ * mengubah stok sungguhan, hanya jawaban yang pasti masuk `items`; yang meragukan masuk `unknown`.
+ */
+const PRODUK_TANPA_DAFTAR = new Set(["robux-instan", "robux-5-hari", "robux-transfer", "private-server", "limited"]);
+
+async function statusItemKatalog(bot, codes) {
+  const perProduk = new Map();
+  for (const c of codes) {
+    const kode = String(c || "").trim();
+    const slug = kode.split("__")[0];
+    if (!perProduk.has(slug)) perProduk.set(slug, new Set());
+    perProduk.get(slug).add(kode);
+  }
+  // Tanpa status layanan, barang yang layanannya sedang ditutup akan terbaca tersedia.
+  if (!(await bot.getStock().catch(() => null))) throw new Error("Status layanan RierBux tidak terbaca, coba lagi sebentar.");
+
+  let janjiDaftar = null;
+  // RierBux membuang game nonaktif dari daftar produk, atau membiarkannya dengan isActive=false.
+  const gameNonaktif = async (slug) => {
+    if (PRODUK_TANPA_DAFTAR.has(slug)) return false;
+    janjiDaftar = janjiDaftar || bot.getStoreProductsList().catch(() => []);
+    const daftar = await janjiDaftar;
+    // Daftar cadangan hasil tebakan dari tautan tidak punya isActive dan bisa tidak lengkap.
+    if (daftar.length < 50 || daftar.some((p) => typeof p.isActive !== "boolean")) return false;
+    const p = daftar.find((x) => x.slug === slug);
+    return !p || p.isActive === false;
+  };
+
+  const items = [];
+  const unknown = [];
+  const cekProduk = async (slug, daftarKode) => {
+    for (const kode of daftarKode) {
+      try {
+        const it = await cekItemKatalog(bot, kode);
+        // Daftar private server hanya memuat game populer: tidak ada di sana bukan berarti habis.
+        if (!it.available && it.reason === ITEM_HILANG && ["private-server", "limited"].includes(slug)) {
+          unknown.push({ code: kode, reason: "Tidak ada di daftar yang terbaca" });
+        } else {
+          items.push({ code: kode, available: it.available, reason: it.reason });
+        }
+      } catch (err) {
+        if (err.code === "ITEM_KOSONG" && (await gameNonaktif(slug))) {
+          for (const k of daftarKode) items.push({ code: k, available: false, reason: "Game nonaktif di RierBux" });
+        } else {
+          for (const k of daftarKode) if (!items.some((x) => x.code === k)) unknown.push({ code: k, reason: err.message });
+        }
+        return;
+      }
+    }
+  };
+  const antre = [...perProduk];
+  await Promise.all(Array.from({ length: 5 }, async () => {
+    while (antre.length) await cekProduk(...antre.shift());
+  }));
+  return { items, unknown };
+}
 
 /**
  * Klasifikasikan response dari GET /api/orders/status?publicId=...
@@ -987,6 +1046,7 @@ module.exports = {
   buildSheetCatalogRows,
   sinkronKatalogCepat,
   cekItemKatalog,
+  statusItemKatalog,
   classifyDeliveryStatus,
   uploadCatalogToSheet,
   reportResultToSheet,
