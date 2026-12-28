@@ -454,6 +454,23 @@ const srv=http.createServer((req,res)=>{
   await assert.rejects(botInstan.buyProduct(w.parseOrderSpec({ ...orderInstan, zone_id: "Password: rahasia;123" })), /stop sebelum bayar/);
   assert.deepStrictEqual(aksi, [["checkoutInstantAction", { itemId: 2612, quantity: 1, expectedTotal: 28520, robloxUsername: "ujiuser", robloxUserId: 99, robloxDisplayName: "Uji User", robloxPassword: "rahasia;123" }]]);
 
+  // "$" di awal teks punya arti khusus di Server Action: harus dikirim "$$", kalau tidak checkout error.
+  const isiAksi = [];
+  const fetchAsli = global.fetch;
+  global.fetch = async (_, opsi) => { isiAksi.push(JSON.parse(opsi.body)[0]); return new Response('1:{"data":{}}', { status: 200 }); };
+  try {
+    const botAksi = new rb.RierBuxBot({ sessionPath: path.join(dir, "sesi-uji4.json"), actionCachePath: path.join(dir, "aksi-uji4.json") });
+    botAksi.ensureAuth = async () => true;
+    const kirimAksi = (isi) => botAksi.callServerAction("/uji", "checkoutInstantAction", isi);
+    await botAksi.checkoutRobuxInstant({ itemId: 1, robloxUsername: "uji", robloxUserId: 9, robloxPassword: bacaZona("Password: $1a®/uji"), expectedTotal: 1 });
+    assert.strictEqual(isiAksi.pop().robloxPassword, "$$1a®/uji", "password berawalan $ harus di-escape");
+    await kirimAksi({ a: "$$x", b: "te$ngah", c: { d: ["$1", 2, null] }, e: "$undefined" });
+    assert.deepStrictEqual(isiAksi.pop(), { a: "$$$x", b: "te$ngah", c: { d: ["$$1", 2, null] }, e: "$undefined" });
+    await kirimAksi(undefined);
+    assert.strictEqual(isiAksi.pop(), "$undefined", "penanda undefined tidak ikut di-escape");
+  } finally { global.fetch = fetchAsli; }
+  console.log("✓ teks berawalan $ (mis. password) sampai utuh ke RierBux");
+
   // Jalur lengkap lewat webhook langsung: password sampai ke pembelian, tidak ada
   // chat ke admin, dan tidak ada rahasia yang ikut ke jawaban maupun hasil di Sheet.
   const chat = [];

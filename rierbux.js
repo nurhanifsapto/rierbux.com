@@ -634,6 +634,16 @@ function parseCsv(csvText) {
   });
 }
 
+/**
+ * Body Server Action: teks berawalan "$" dibaca server sebagai referensi, jadi ditulis "$$" (sama seperti
+ * encodeReply React). Tanpa ini password seperti "$abc12" membuat checkout error. "$undefined" = penanda kosong.
+ */
+function encodeActionBody(inputObj) {
+  return JSON.stringify([inputObj === undefined ? "$undefined" : inputObj], (_, v) =>
+    typeof v === "string" && v.startsWith("$") && v !== "$undefined" ? `$${v}` : v
+  );
+}
+
 /** Parse response Next.js Server Action (`text/x-component` + `x-action-redirect`) */
 function parseServerActionResponse(res, rawText) {
   const redirectHeader = res.headers.get("x-action-redirect") || "";
@@ -1086,7 +1096,7 @@ class RierBuxBot {
         origin: this.baseUrl,
         referer: fullUrl,
       }),
-      body: JSON.stringify([inputObj === undefined ? "$undefined" : inputObj]),
+      body: encodeActionBody(inputObj),
     });
     this.absorbSetCookies(res);
 
