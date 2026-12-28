@@ -309,13 +309,11 @@ function doPost(e) {
     if (String(data.secret || "") !== SECRET) return jawab_({ ok: false, error: "secret salah" });
 
     const action = String(data.action || (data.trx_id || data.t_id ? "result" : "")).toLowerCase();
-    const hasPendingMetaWrite =
-      action === "pending" &&
-      ((data.saldo !== undefined && data.saldo !== null && String(data.saldo).trim() !== "") ||
-        Boolean(data.stock_summary) ||
-        Boolean(data.store_hours) ||
-        Boolean(data.store_hours_json));
-    const needsWriteLock = hasPendingMetaWrite || ["order", "claim", "result", "ack", "catalog"].indexOf(action) !== -1;
+    // "pending" SENGAJA tidak ikut mengunci walau membawa saldo/stok/jam buka. Itu cuma menimpa sel
+    // di tab Meta, jadi yang terakhir menang dan tidak ada yang perlu dijaga. Waktu masih mengunci,
+    // satu "pending" yang macet di sisi Google menahan kuncinya 6 menit penuh (batas eksekusi Apps
+    // Script), dan selama itu tidak ada order yang bisa ditulis (28 Des 2026, 12:07 dan 12:57 WIB).
+    const needsWriteLock = ["order", "claim", "result", "ack", "catalog"].indexOf(action) !== -1;
     if (needsWriteLock) {
       lock = LockService.getScriptLock();
       lock.waitLock(20000);
