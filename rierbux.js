@@ -2279,10 +2279,13 @@ class RierBuxBot {
       paymentResult = await this.createDuitkuPayment(created.publicId, paymentMethodId, promoCode);
     }
 
+    const paidTotal = payMethod === "balance" ? await this.getPaidTotal(created.publicId) : null;
+
     const finalRecord = {
       publicId: created.publicId,
       orderUrl: `${this.baseUrl}/orders/${created.publicId}`,
       ...preview,
+      paidTotal,
       promoInfo,
       paymentStatus: payMethod === "balance" ? "paid" : "unpaid",
       paymentUrl: paymentResult?.paymentUrl || null,
@@ -2444,6 +2447,39 @@ class RierBuxBot {
     if (description) payload.description = String(description).trim();
     const res = await this.callServerAction(`/orders/${publicId}`, "createReviewAction", payload);
     return res.data;
+  }
+
+  /**
+   * Harga akhir satu order (Rupiah) setelah diskon item, promo dan membership.
+   * Harga katalog belum memuat diskon membership — RierBux baru memotongnya saat checkout — jadi
+   * `expectedTotal` bisa lebih tinggi dari yang benar-benar ditagih.
+   * null = tidak terbaca. Tidak pernah melempar dan dibatasi waktu: dipanggil setelah uang keluar,
+   * jadi tidak boleh menggagalkan atau menahan laporan hasilnya.
+   */
+  async getPaidTotal(publicId, { timeoutMs = 10_000 } = {}) {
+    const cleanId = String(publicId || "").replace(/^#/, "").trim();
+    const valid = (n) => (Number.isFinite(n) && n > 0 ? n : null);
+    const baca = async () => {
+      if (this.apiKey) {
+        try {
+          const total = valid((await this.fetchV1(`/api/v1/orders/${encodeURIComponent(cleanId)}`)).data?.total);
+          if (total) return total;
+        } catch {}
+      }
+      for (const search of [cleanId, undefined]) {
+        const { orders } = await this.getChatOrders({ search, limit: 10 });
+        const items = (orders || []).find((o) => o.publicId === cleanId)?.orderItems;
+        // Field yang hilang menghasilkan NaN → null, bukan dianggap "tanpa diskon".
+        if (items) return valid(items.reduce((s, it) => s + it.totalPrice - it.itemDiscount - it.promoCodeDiscount - it.membershipDiscount, 0));
+      }
+      return null;
+    };
+    let timer;
+    const batas = new Promise((resolve) => { timer = setTimeout(resolve, timeoutMs, null); });
+    const total = await Promise.race([baca().catch(() => null), batas]);
+    clearTimeout(timer);
+    if (total === null) console.error(`⚠️  [HARGA AKHIR] #${cleanId}: harga setelah diskon tidak terbaca`);
+    return total;
   }
 
   async getOrderDetail(publicId) {
@@ -4117,7 +4153,7 @@ async function runInteractive(bot) {
               console.log(`\n💾 Transaksi Lokal Tersimpan (${logs.length}):\n`);
               logs.slice(0, 15).forEach((t, i) => {
                 console.log(
-                  `  ${i + 1}. [${t.saved_wib || t.saved_at}] #${t.publicId || "-"} | ${t.product || t.type} — ${t.itemName || "-"} x${t.quantity || 1} (${fmtRp(t.expectedTotal ?? t.total)}) [${t.paymentStatus}]`
+                  `  ${i + 1}. [${t.saved_wib || t.saved_at}] #${t.publicId || "-"} | ${t.product || t.type} — ${t.itemName || "-"} x${t.quantity || 1} (${fmtRp(t.paidTotal ?? t.expectedTotal ?? t.total)}) [${t.paymentStatus}]`
                 );
                 if (t.roblox?.username) console.log(`     Roblox: @${t.roblox.username} | ${t.orderUrl || ""}`);
                 if (t.paymentUrl) console.log(`     Pay URL: ${t.paymentUrl}`);

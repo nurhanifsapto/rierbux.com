@@ -575,6 +575,69 @@ const srv=http.createServer((req,res)=>{
   assert.deepStrictEqual([besok["fish-it"], besok["sols-rng"]], ["join", "chat"], "dibaca ulang tiap 6 jam; yang gagal memakai nilai terakhir");
   console.log("✓ cara kirim (join / tinggal tunggu / chat admin) mengikuti halaman produk RierBux");
 
+  // Harga yang dilaporkan = yang benar-benar dibayar. Diskon membership baru dipotong RierBux saat
+  // checkout, jadi harga katalog (Lightning 220.500) lebih tinggi dari tagihannya (190.733).
+  const pesanan = (x) => ({ publicId: "RB-HARGA1", orderItems: [{ totalPrice: 220500, itemDiscount: 0, promoCodeDiscount: 0, membershipDiscount: 29767, ...x }] });
+  const botHarga = (x) => Object.assign(new rb.RierBuxBot({ sessionPath: path.join(dir, "sesi-harga.json"), actionCachePath: path.join(dir, "aksi-harga.json") }), { apiKey: "", ...x });
+  const bayar = (orders) => botHarga({ getChatOrders: async () => ({ orders }) }).getPaidTotal("#RB-HARGA1");
+  assert.strictEqual(await bayar([{ publicId: "RB-LAIN", orderItems: [{ totalPrice: 1 }] }, pesanan()]), 190733);
+  assert.strictEqual(await bayar([pesanan({ itemDiscount: 500, promoCodeDiscount: 233, membershipDiscount: 0 })]), 219767);
+  assert.strictEqual(await bayar([pesanan({ membershipDiscount: undefined })]), null, "diskon tidak terbaca: jangan menebak");
+  assert.strictEqual(await bayar([{ publicId: "RB-HARGA1", orderItems: [] }]), null);
+  assert.strictEqual(await bayar([]), null);
+  assert.strictEqual(await botHarga({ getChatOrders: async () => { throw new Error("502"); } }).getPaidTotal("RB-HARGA1"), null, "gangguan tidak boleh menggagalkan order yang sudah dibayar");
+  assert.strictEqual(await botHarga({ getChatOrders: () => new Promise(() => {}) }).getPaidTotal("RB-HARGA1", { timeoutMs: 20 }), null, "tidak boleh menahan laporan hasil");
+  assert.strictEqual(await botHarga({ apiKey: "rb_x", fetchV1: async () => ({ data: { total: 190733 } }) }).getPaidTotal("RB-HARGA1"), 190733);
+  assert.strictEqual(await botHarga({ apiKey: "rb_x", fetchV1: async () => { throw new Error("401"); }, getChatOrders: async () => ({ orders: [pesanan()] }) }).getPaidTotal("RB-HARGA1"), 190733);
+
+  const beliHarga = (getChatOrders) => botHarga({
+    ensureAuth: async () => true,
+    getProductDetail: async () => ({ pagePath: "/products/blox-fruits", name: "Blox Fruits", allItems: [{ id: 346, name: "Lightning", price: 220500, unitPrice: 220500, minQuantity: 1 }] }),
+    checkRobloxUsername: async () => ({ valid: true, user: { id: 9, username: "uji", displayName: "Uji" } }),
+    getBalance: async () => ({ riercoins: 1e6 }),
+    checkoutProduct: async (x) => { assert.strictEqual(x.expectedTotal, 220500, "checkout tetap memakai harga katalog"); return { publicId: "RB-HARGA1" }; },
+    payWithBalance: async () => ({}),
+    getChatOrders,
+  }).buyProduct({ slug: "blox-fruits", itemId: 346, robloxUsername: "uji", dryRun: false });
+  assert.strictEqual((await beliHarga(async () => ({ orders: [pesanan()] }))).order.paidTotal, 190733);
+  assert.strictEqual((await beliHarga(async () => { throw new Error("502"); })).order.paidTotal, null);
+
+  // Lewat worker: baris yang masih memuat harga katalog dikoreksi saat ordernya terkirim.
+  const jalankanWorker = async (paid) => {
+    const hasil = [];
+    const sheet = http.createServer((req, res) => {
+      let b = ""; req.on("data", (c) => (b += c));
+      req.on("end", () => {
+        const j = JSON.parse(b);
+        if (j.action === "result") { hasil.push(j); status.running = false; }
+        const data = j.action === "processing" ? [{ ref: "TRXOD-H#1", t_id: "RB-HARGA1", product: "Blox Fruits", item: "Lightning", player_id: "uji", amount: "220500", status: "PROCESSING" }] : [];
+        res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, data }));
+      });
+    });
+    await new Promise((r) => sheet.listen(0, "127.0.0.1", r));
+    let status;
+    const envAsli = { url: process.env.GSHEET_WEBHOOK_URL, poll: process.env.POLL_INTERVAL_MS };
+    process.env.GSHEET_WEBHOOK_URL = `http://127.0.0.1:${sheet.address().port}/exec`;
+    process.env.POLL_INTERVAL_MS = "2000";
+    const pengaman = setTimeout(() => { status.running = false; }, 8000);
+    try {
+      await w.runWorker({
+        getBalance: async () => ({ riercoins: 5 }), getStock: async () => null, getStoreStatus: async () => null,
+        getOrderStatus: async () => ({ paymentStatus: "paid", itemStatuses: ["delivered"] }),
+        getOrderDetail: async () => ({ order: { items: [] } }), getPaidTotal: async () => paid,
+      }, { createDashboardServer: (_, o) => { status = o.workerState; return { start: async () => {}, server: { close() {} } }; }, syncCatalog: async () => ({ total_items: 0 }), fmtWIB: () => "" });
+    } finally {
+      clearTimeout(pengaman);
+      process.env.GSHEET_WEBHOOK_URL = envAsli.url;
+      if (envAsli.poll === undefined) delete process.env.POLL_INTERVAL_MS; else process.env.POLL_INTERVAL_MS = envAsli.poll;
+      sheet.close(); sheet.closeAllConnections();
+    }
+    return hasil.map((h) => [h.status, h.amount]);
+  };
+  assert.deepStrictEqual(await jalankanWorker(190733), [["SUCCESS", "190733"]]);
+  assert.deepStrictEqual(await jalankanWorker(null), [["SUCCESS", "220500"]], "harga akhir tidak terbaca: pakai yang sudah tercatat");
+  console.log("✓ harga yang dilaporkan = yang dibayar setelah diskon membership");
+
   fs.rmSync(dir,{recursive:true,force:true});
   console.log("\nSEMUA UJI LULUS");
 })().catch(e=>{ console.error("GAGAL:",e.message); process.exit(1); });

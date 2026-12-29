@@ -590,6 +590,8 @@ async function kurasHasilTertunda() {
 
 /** Kirim hasil transaksi ke tab "Orders" Google Sheet v3 + optional outbound callback */
 async function reportResultToSheet({ ref, status, order, endingBalance, error }) {
+  // paidTotal = setelah diskon membership; expectedTotal (harga katalog) hanya cadangan.
+  const harga = order?.paidTotal ?? order?.expectedTotal ?? "";
   const payload = {
     ref: ref || "",
     status: status || "SUCCESS",
@@ -599,7 +601,7 @@ async function reportResultToSheet({ ref, status, order, endingBalance, error })
     item: order?.itemName ? `${order.itemName}${order.quantity > 1 ? ` x${order.quantity}` : ""}` : "",
     player_id: order?.roblox?.username || order?.placeId || "",
     sn: order?.sn || "",
-    amount: order?.expectedTotal !== undefined && order?.expectedTotal !== "" ? String(order.expectedTotal) : "",
+    amount: String(harga),
     ending_balance: endingBalance !== undefined && endingBalance !== null ? String(endingBalance) : "",
     order_url: order?.orderUrl || "",
     error: error || "",
@@ -987,6 +989,7 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
                     itemName: row.item,
                     roblox: { username: row.player_id },
                     sn: psLink,
+                    paidTotal: await bot.getPaidTotal(row.t_id),
                     expectedTotal: row.amount || undefined,
                     orderUrl: row.order_url,
                   },
