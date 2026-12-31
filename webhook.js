@@ -409,6 +409,7 @@ async function cekItemKatalog(bot, code) {
     code: kode,
     available: false,
     reason: it ? it.unavailableReason || "Stok habis" : ITEM_HILANG,
+    ...(it?.opensAtMs ? { opens_at_ms: it.opensAtMs } : {}),
   };
 }
 cekItemKatalog.lupakan = () => produkSegar.clear();
@@ -452,7 +453,7 @@ async function statusItemKatalog(bot, codes) {
         if (!it.available && it.reason === ITEM_HILANG && ["private-server", "limited"].includes(slug)) {
           unknown.push({ code: kode, reason: "Tidak ada di daftar yang terbaca" });
         } else {
-          items.push({ code: kode, available: it.available, reason: it.reason });
+          items.push({ code: kode, available: it.available, reason: it.reason, ...(it.opens_at_ms ? { opens_at_ms: it.opens_at_ms } : {}) });
         }
       } catch (err) {
         if (err.code === "ITEM_KOSONG" && (await gameNonaktif(slug))) {

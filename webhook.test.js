@@ -432,6 +432,46 @@ const srv=http.createServer((req,res)=>{
   }
   console.log("✓ status banyak item: habis/nonaktif pasti, gangguan masuk unknown");
 
+  // 12c) Jam buka per game: tiap halaman produk membawa jedanya sendiri.
+  {
+    const BUKA = 1798779600000; // 1 Jan 2027 12:00 WIB
+    const jeda = { reason: "paused", label: "Buka 1 Jan jam 12:00 WIB", shortLabel: "Buka 1 Jan", opensAtMs: BUKA };
+    const layanan = `{"handlerId":"robux-5d","status":"ready","purchaseBlock":{"reason":"schedule","label":"Buka jam 09:00 WIB","opensAtMs":1}}`;
+    const halamanGame = (props, blok = "") => `30:{"handlerStocks":[${layanan}]}\n${blok}a6:["$","$Lb4",null,{${props}"children":[{"variations":[{"id":1,"name":"Game Passes","items":[{"id":7900,"name":"Backfire Pro","unitPrice":5359,"stock":null},{"id":7901,"name":"Langka","unitPrice":1,"stock":0}]}]}]}]`;
+    const nilai = `"value":{"productSlug":"drag-drive-simulator","isProductActive":true},`;
+    const rujukan = `a4:["$","div",null,{"children":[["$","$Lb0",null,{"block":${JSON.stringify(jeda)},"compact":true}],false]}]\n`;
+    const kasus = {
+      rujukan: halamanGame(`"purchaseBlock":"$a4:props:children:0:props:block",${nilai}`, rujukan),
+      langsung: halamanGame(`"purchaseBlock":${JSON.stringify(jeda)},${nilai}`),
+      urutanLain: halamanGame(`${nilai}"purchaseBlock":${JSON.stringify(jeda)},`),
+    };
+    for (const [nama, rsc] of Object.entries(kasus)) assert.deepStrictEqual(rb.detectJedaProdukFromRsc(rsc), jeda, nama);
+    assert.strictEqual(rb.detectJedaProdukFromRsc(halamanGame(`"purchaseBlock":null,${nilai}`)), null, "jeda layanan lain bukan jeda game ini");
+    assert.strictEqual(rb.detectJedaProdukFromRsc(halamanGame("")), null);
+    assert.ok(rb.detectJedaProdukFromRsc(halamanGame(`"purchaseBlock":"$zz:props:block",${nilai}`)), "rujukan tak terbaca tetap dianggap dijeda");
+
+    const botHalaman = (rsc, v1) => {
+      const b = new rb.RierBuxBot({ sessionPath: path.join(dir, "sesi-jeda.json"), actionCachePath: path.join(dir, "aksi-jeda.json") });
+      b.apiKey = v1 ? "uji" : "";
+      b.fetchPageRsc = async () => ({ rsc });
+      b.getStock = async () => stokManual();
+      b.getAllV1Products = async () => { if (v1 instanceof Error) throw v1; return v1; };
+      return b;
+    };
+    const kode = ["drag-drive-simulator__7900", "drag-drive-simulator__7901"];
+    const tutupGame = [
+      { code: kode[0], available: false, reason: jeda.label, opens_at_ms: BUKA },
+      { code: kode[1], available: false, reason: "Stok habis" },
+    ];
+    // API resmi hanya memberi teks jamnya; waktunya diambil dari halaman produk.
+    const v1 = (available, unavailableReason) => ({ id: 7900, name: "Backfire Pro", variation: "Game Passes", price: 5359, stock: null, available, unavailableReason });
+    const v1Tutup = [v1(false, jeda.label), { ...v1(false, "Stok habis"), id: 7901, stock: 0 }];
+    assert.deepStrictEqual((await status(botHalaman(kasus.rujukan, new Error("HTTP 502")), kode)).items, tutupGame, "API gagal: jeda dibaca dari halaman");
+    assert.deepStrictEqual((await status(botHalaman(kasus.rujukan, v1Tutup), kode)).items, tutupGame, "API resmi");
+    assert.deepStrictEqual((await status(botHalaman(halamanGame(`"purchaseBlock":null,${nilai}`)), kode)).items[0], { code: kode[0], available: true, reason: null });
+  }
+  console.log("✓ jam buka per game: halaman produk & API resmi, habis ≠ tutup");
+
   // 13) Robux Instan: password dibaca dari Zone ID, dan bot tidak mengirim chat ke admin RierBux.
   const orderInstan = { ref: "TRXOD-X#1", product_id: "Robux Instan", item_code: "robux-instan__2612", user_id: "ujiuser" };
   const bacaZona = (zone_id) => { const s = w.parseOrderSpec({ ...orderInstan, zone_id }); return s.robloxPassword; };

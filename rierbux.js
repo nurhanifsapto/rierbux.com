@@ -1593,6 +1593,7 @@ class RierBuxBot {
     const ldMatch = rsc.match(/"@type":"Product","name":"([^"]+)"/);
     if (ldMatch) productName = ldMatch[1];
     const productInactive = /"isProductActive":false/.test(rsc);
+    const jeda = isTopup ? null : detectJedaProdukFromRsc(rsc);
     const nowMs = Date.now();
     const evalItemAvail = (it) => {
       const stockZero = it.stock !== null && it.stock !== undefined && Number(it.stock) <= 0;
@@ -1602,6 +1603,7 @@ class RierBuxBot {
       if (productInactive) return { available: false, unavailableReason: "Nggak tersedia" };
       if (expired) return { available: false, unavailableReason: "Sudah berakhir" };
       if (stockZero && !isPreorder) return { available: false, unavailableReason: "Stok habis" };
+      if (jeda) return { available: false, unavailableReason: jeda.label || "Lagi tutup" };
       return { available: true, unavailableReason: null };
     };
 
@@ -1689,6 +1691,7 @@ class RierBuxBot {
       isTopup,
       needsJoinServer: isTopup ? false : detectNeedsJoinServerFromRsc(rsc),
       caraKirim: isTopup ? null : detectCaraKirimFromRsc(rsc),
+      jeda,
       source: "rsc",
       variations,
       allItems,
@@ -3196,6 +3199,36 @@ function detectNeedsJoinServerFromRsc(rsc) {
   return needsJoinDariCaraKirim(detectCaraKirimFromRsc(rsc));
 }
 
+/**
+ * Jeda pembelian SATU game dari halaman produknya: { reason, label, opensAtMs, ... } atau null bila buka.
+ * Halaman yang sama juga memuat jeda layanan lain (robux-5d, private-server), jadi yang dibaca hanya
+ * props yang membungkus produk ini. Nilainya sering berupa rujukan RSC ("$a4:props:children:0:props:block").
+ */
+function detectJedaProdukFromRsc(rsc) {
+  const txt = String(rsc || "");
+  const idx = txt.indexOf('"value":{"productSlug":');
+  if (idx === -1) return null;
+  let awal = idx - 1;
+  for (let dalam = 0; awal >= 0; awal--) {
+    const ch = txt[awal];
+    if (ch === "}" || ch === "]") dalam++;
+    else if ((ch === "{" || ch === "[") && dalam-- === 0) break;
+  }
+  const jeda = extractBalancedJson(txt, awal)?.purchaseBlock;
+  if (!jeda) return null;
+  if (typeof jeda === "object") return jeda;
+
+  const [baris, ...jalur] = String(jeda).replace(/^\$/, "").split(":");
+  const m = /^[0-9a-f]+$/i.test(baris) ? new RegExp(`(?:^|\\n)${baris}:(?=[\\[{])`).exec(txt) : null;
+  let isi = m ? extractBalancedJson(txt, m.index + m[0].length) : null;
+  for (const kunci of jalur) {
+    // Elemen React ditulis ["$", tipe, key, props].
+    isi = Array.isArray(isi) && isi[0] === "$" && kunci === "props" ? isi[3] : isi?.[kunci];
+  }
+  // Ada jeda tapi isinya tidak terbaca: tetap dijeda, hanya jamnya yang tidak diketahui.
+  return isi && typeof isi === "object" ? isi : { reason: null, label: "Lagi tutup", opensAtMs: null };
+}
+
 function extractOrderPublicId(str) {
   if (!str) return null;
   const m = String(str).match(/\/orders\/(RB-[A-Z0-9]+)/i);
@@ -3333,6 +3366,7 @@ async function ambilProdukKatalog(bot, slug) {
   let name = null;
   let needsJoinServer = null;
   let caraKirim = null;
+  let jeda = null;
   if (slug === "private-server") {
     items = itemPrivateServer(await bot.getPopularPrivateServers(), stockByHandler);
   } else if (slug === "limited") {
@@ -3346,6 +3380,7 @@ async function ambilProdukKatalog(bot, slug) {
     name = d.name;
     if (!topup && typeof d.needsJoinServer === "boolean") needsJoinServer = d.needsJoinServer;
     if (!topup) caraKirim = d.caraKirim || null;
+    jeda = d.jeda || null;
     if (v1.length > 0) {
       items = v1;
     } else {
@@ -3355,6 +3390,13 @@ async function ambilProdukKatalog(bot, slug) {
   }
   if (items.length === 0) {
     throw Object.assign(new Error(`Daftar item '${slug}' tidak terbaca dari RierBux, coba lagi sebentar.`), { code: "ITEM_KOSONG" });
+  }
+  // Item hanya membawa teksnya ("Buka 1 Jan jam 12:00 WIB"); waktunya ada di jeda game atau layanannya.
+  const semuaJeda = [jeda, ...Object.values(stockByHandler).map((h) => h.purchaseBlock)];
+  for (const it of items) {
+    if (it.available !== false) continue;
+    const cocok = semuaJeda.find((j) => j?.label && j.label === it.unavailableReason);
+    if (cocok && Number.isFinite(cocok.opensAtMs)) it.opensAtMs = cocok.opensAtMs;
   }
   return { slug, name: cleanProductDisplayName(slug, name), needsJoinServer, caraKirim, items, stock };
 }
@@ -4760,6 +4802,7 @@ module.exports = {
   cleanProductDisplayName,
   detectNeedsJoinServerFromRsc,
   detectCaraKirimFromRsc,
+  detectJedaProdukFromRsc,
   bacaCaraKirim,
   parseContactSchedule,
   buildStoreHoursSummary,
