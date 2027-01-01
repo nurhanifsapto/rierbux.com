@@ -41,6 +41,10 @@ async function susunIsiPesanan(bot, order) {
     if (!/^\d+$/.test(String(spec.placeId || ""))) throw gagalPasti("Place ID private server kosong atau bukan angka.");
     const game = (await bot.fetchV1(`/api/v1/private-servers/${spec.placeId}`)).data;
     if (!game?.productItemId) throw gagalPasti(`Private server untuk place ${spec.placeId} tidak dijual RierBux.`);
+    // Harga jual dihitung dari item yang dipesan. Place ID isian pembeli bisa mengarah ke game yang lebih mahal.
+    if (spec.itemId && Number(spec.itemId) !== Number(game.productItemId)) {
+      throw gagalPasti(`Place ID ${spec.placeId} bukan private server yang dipesan (item ${spec.itemId}), belum ada yang dibeli.`);
+    }
     item = { ...game, id: game.productItemId, deliveryMethod: "private-server" };
   } else {
     const slug = { "robux-5d": "robux-5-hari", "robux-transfer": "robux-transfer", "robux-instant": "robux-instan" }[spec.type] || spec.slug;
@@ -146,7 +150,9 @@ function buatMesinPesanan({ bot, dir, sheet = null, selesai = () => {}, sekarang
     amount: p.total ? String(p.total) : "",
     ending_balance: p.saldo ?? "",
     error: p.status === "FAILED" ? p.alasan || "" : "",
+    tahap: p.tahap,
     catatan: p.status === "PROCESSING" && p.tahap !== "antre" ? p.alasan || "" : "", // gangguan sesaat bukan catatan
+    tunda: p.tahap === "antre" ? p.alasan || "" : "",
   });
 
   function terima(order, { barisAda = false } = {}) {
@@ -231,7 +237,8 @@ function buatMesinPesanan({ bot, dir, sheet = null, selesai = () => {}, sekarang
     try {
       data = await bot.buatPesananV1(p.isi, p.ref);
     } catch (err) {
-      if (!err.code || err.status === 500) {
+      // Hanya kode dari RierBux yang berupa teks; batas waktu fetch memakai code angka (23).
+      if (typeof err.code !== "string" || err.status === 500) {
         tundaUlang(p, err); // tanpa jawaban yang jelas: tetap ragu
       } else if (err.code === "rate_limited") {
         p.ragu = raguSebelumnya;
@@ -319,10 +326,15 @@ function buatMesinPesanan({ bot, dir, sheet = null, selesai = () => {}, sekarang
             order_url: r.t_id ? `${bot.baseUrl}/orders/${r.t_id}` : "", error: r.error || r.catatan,
           });
           p.tercatat = versi;
+          delete p.saldo; // saldo saat membeli, basi untuk catatan berikutnya
           simpan();
         } catch (err) {
           log(`⚠️  [CATATAN SHEET] ref=${p.ref}: ${ringkasGalat(err)}, dicoba lagi nanti`);
-          return;
+          if (err.jawabanTidakSampai) return; // Sheet-nya mati, yang lain pasti ikut gagal
+          if (/ref tidak ditemukan/.test(err.message)) {
+            p.barisAda = false; // barisnya dihapus dari Sheet: buat lagi di putaran berikutnya
+            simpan();
+          }
         }
       }
     } finally {

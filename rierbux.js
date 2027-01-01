@@ -748,6 +748,7 @@ class RierBuxBot {
     this.sessionPath = opts.sessionPath || SESSION_PATH;
     this.actionCachePath = opts.actionCachePath || ACTION_CACHE_PATH;
     this.readRetryDelaysMs = opts.readRetryDelaysMs || READ_RETRY_DELAYS_MS;
+    this.readTimeoutMs = opts.readTimeoutMs || 20_000;
 
     this.session = null;
     this.jar = new CookieJar();
@@ -857,7 +858,7 @@ class RierBuxBot {
       const bisaUlang = i < this.readRetryDelaysMs.length;
       let alasan;
       try {
-        const res = await fetch(url, init);
+        const res = await fetch(url, { signal: AbortSignal.timeout(this.readTimeoutMs), ...init });
         if (!bisaUlang || !TRANSIENT_HTTP_STATUS.has(res.status)) return res;
         alasan = `HTTP ${res.status}`;
         await res.body?.cancel().catch(() => {});

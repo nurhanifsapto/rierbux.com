@@ -95,7 +95,7 @@ Semua panggilan wajib header `x-api-key` = `DASHBOARD_SECRET` (atau `GSHEET_SECR
 | Method | Path | Keterangan |
 | --- | --- | --- |
 | `POST` | `/api/pesanan` | Body sama dengan baris Sheet: `ref`, `order_ref`, `product_id`, `item_code`, `product`, `item`, `user_id`, `zone_id`. Jawaban 202 = tersimpan di disk, pembelian jalan di belakang. Ref yang sama tidak pernah dibeli dua kali |
-| `GET` | `/api/pesanan?ref=A&ref=B` | Status tiap ref: `PROCESSING`, `SUCCESS`, atau `FAILED`, plus `t_id`, `sn`, `amount`, `error`, `catatan` |
+| `GET` | `/api/pesanan?ref=A&ref=B` | Status tiap ref: `PROCESSING`, `SUCCESS`, atau `FAILED`, plus `t_id`, `sn`, `amount`, `error`, `catatan`, `tahap` (`antre` = belum terbeli), `tunda` (alasan percobaan terakhir belum berhasil) |
 
 - Antrean disimpan di `RIERBUX_DATA_DIR/pesanan-api.json`. Password Roblox dihapus dari sana begitu pesanannya jadi atau gagal.
 - Google Sheet hanya menerima catatan transaksi. Baris `PENDING` yang ditulis GerbangAPI saat bot tidak terjangkau tetap diambil dan dibeli lewat jalur yang sama.

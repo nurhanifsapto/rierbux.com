@@ -239,6 +239,79 @@ test("private server dipesan dari place ID dan linknya jadi SN", async (t) => {
   assert.deepStrictEqual([r.status, r.sn], ["SUCCESS", "https://roblox.com/share?x=1"]);
 });
 
+test("RierBux tidak menjawab sampai batas waktu: tetap ragu, bukan gagal", async (t) => {
+  const s = await siapkan(t), m = s.mesin();
+  const asli = s.bot.buatPesananV1.bind(s.bot);
+  s.bot.buatPesananV1 = (isi, key) => asli(isi, key, { timeoutMs: 50 });
+  s.jawabPost = ({ ke }) => (ke === 1 ? new Promise((r) => setTimeout(r, 400)) : null);
+  m.terima(ORDER);
+  await m.langkah();
+  assert.strictEqual(m.lihat([ORDER.ref])[0].status, "PROCESSING");
+  await maju(s, m, 2);
+  assert.deepStrictEqual([s.post.length, s.jadi.size, m.lihat([ORDER.ref])[0].t_id], [2, 1, "RB-UJI1"]);
+});
+
+test("permintaan baca yang menggantung diputus supaya pesanan lain tidak tertahan", async (t) => {
+  const srv = http.createServer(() => {});
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => { srv.close(); srv.closeAllConnections(); });
+  const bot = new RierBuxBot({ baseUrl: `http://127.0.0.1:${srv.address().port}`, apiKey: "rb_uji", readRetryDelaysMs: [], readTimeoutMs: 50 });
+  await assert.rejects(bot.fetchV1("/api/v1/riercoins"));
+});
+
+test("Place ID pembeli mengarah ke game lain: ditolak, tidak dibeli", async (t) => {
+  const s = await siapkan(t), m = s.mesin();
+  s.private = { placeId: 77, name: "Game mahal", productItemId: 5555, unitPrice: 750000, discounts: { item: 0, membershipBasisPoints: 0 } };
+  m.terima({ ...ORDER, item_code: "private-server__812", user_id: "77" });
+  await m.langkah();
+  const [r] = m.lihat([ORDER.ref]);
+  assert.strictEqual(r.status, "FAILED");
+  assert.match(r.error, /812/);
+  assert.strictEqual(s.post.length, 0);
+});
+
+test("baris Sheet yang hilang dibuat ulang dan tidak menahan catatan pesanan lain", async (t) => {
+  const s = await siapkan(t);
+  const baris = new Set(["lain"]), catatan = [];
+  let tolakRef = null;
+  const m = buatMesinPesanan({
+    bot: s.bot, dir: s.dir, sekarang: () => s.jam, log: () => {},
+    sheet: async (action, isi) => {
+      if (isi.ref === tolakRef) throw new Error("isi ditolak");
+      if (action === "order") { baris.add(isi.ref); return { ok: true }; }
+      if (!baris.has(isi.ref)) throw new Error("ref tidak ditemukan di sheet");
+      catatan.push(isi.ref);
+    },
+  });
+  m.terima({ ...ORDER, ref: "hilang" }, { barisAda: true });
+  m.terima({ ...ORDER, ref: "tolak" });
+  m.terima({ ...ORDER, ref: "lain" }, { barisAda: true });
+  tolakRef = "tolak";
+  await m.langkah(); await m.catatSheet();
+  assert.deepStrictEqual(catatan, ["lain"]);
+  await m.catatSheet();
+  assert.deepStrictEqual(catatan, ["lain", "hilang"]);
+});
+
+test("saldo hanya dicatat sekali, tidak menimpa saldo yang lebih baru", async (t) => {
+  const s = await siapkan(t), m = s.mesin();
+  m.terima(ORDER, { barisAda: true });
+  await m.langkah(); await m.catatSheet();
+  s.pesanan = pesananV1({}, { status: "delivered" });
+  s.jam += 60_000; await m.langkah(); await m.catatSheet();
+  assert.deepStrictEqual(s.sheet.map((x) => x.ending_balance), ["500000", ""]);
+});
+
+test("pesanan yang belum terbeli memberi tahu kenapa masih ditunda", async (t) => {
+  const s = await siapkan(t), m = s.mesin();
+  s.jawabPost = () => ({ tolak: galat(503, "roblox_unavailable") });
+  m.terima(ORDER);
+  await m.langkah();
+  const [r] = m.lihat([ORDER.ref]);
+  assert.deepStrictEqual([r.tahap, r.catatan], ["antre", ""]);
+  assert.match(r.tunda, /roblox_unavailable/);
+});
+
 test("item tidak ada di RierBux atau password kosong: gagal tanpa memesan", async (t) => {
   const s = await siapkan(t, { produk: [] }), m = s.mesin();
   m.terima(ORDER);
