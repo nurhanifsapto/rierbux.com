@@ -8,11 +8,13 @@
  *
  * Google Sheet hanya catatan. Sheet yang lambat atau mati tidak menahan pembelian.
  */
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { parseOrderSpec } = require("./webhook.js");
 
 const NAMA_BERKAS = "pesanan-api.json";
+const NAMA_KUNCI = "pesanan-api.lock";
 const CEK_STATUS_MS = 60_000;
 const MENYERAH_MS = 10 * 60_000;
 // Lewat ini pesanan bisa saja sudah di-Order Ulang operator, jadi tidak boleh dibeli lagi.
@@ -352,4 +354,54 @@ function buatMesinPesanan({ bot, dir, sheet = null, selesai = () => {}, sekarang
   };
 }
 
-module.exports = { buatMesinPesanan, klasifikasiPesanan };
+/**
+ * Satu folder antrean hanya boleh dipegang satu bot. Saat deploy, container baru menyala sebelum yang
+ * lama mati; tanpa kunci ini keduanya saling menimpa daftar pesanan. Panggil SEBELUM buatMesinPesanan.
+ * Kunci yang detaknya berhenti `basiMs` dianggap milik bot yang sudah mati.
+ * @returns fungsi pelepas kunci (sinkron, aman dipanggil dari process "exit")
+ */
+async function kunciAntrean({ dir, jedaMs = 1_000, detakMs = 5_000, basiMs = 30_000, log = console.log, tersingkir = () => process.exit(1) }) {
+  const berkas = path.join(dir, NAMA_KUNCI);
+  const id = crypto.randomUUID();
+  const milikKita = () => {
+    try {
+      return fs.readFileSync(berkas, "utf8") === id;
+    } catch {
+      return false;
+    }
+  };
+  fs.mkdirSync(dir, { recursive: true });
+  for (let menunggu = false; ; ) {
+    try {
+      fs.writeFileSync(berkas, id, { flag: "wx" });
+      break;
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+    }
+    try {
+      if (Date.now() - fs.statSync(berkas).mtimeMs > basiMs) {
+        fs.unlinkSync(berkas);
+        continue;
+      }
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err;
+      continue; // baru saja dilepas
+    }
+    if (!menunggu) log("⏳ [PESANAN] Bot lain masih memegang antrean, menunggu dilepas...");
+    menunggu = true;
+    await new Promise((r) => setTimeout(r, jedaMs));
+  }
+  const detak = setInterval(() => {
+    if (milikKita()) return fs.utimesSync(berkas, new Date(), new Date());
+    clearInterval(detak);
+    log("🛑 [PESANAN] Antrean diambil alih bot lain, berhenti");
+    tersingkir();
+  }, detakMs);
+  detak.unref();
+  return () => {
+    clearInterval(detak);
+    if (milikKita()) fs.unlinkSync(berkas);
+  };
+}
+
+module.exports = { buatMesinPesanan, klasifikasiPesanan, kunciAntrean };

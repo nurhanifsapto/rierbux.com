@@ -678,10 +678,13 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
     yatimDilaporkan: new Set(),
   };
 
-  const { buatMesinPesanan } = require("./pesanan.js");
+  const { buatMesinPesanan, kunciAntrean } = require("./pesanan.js");
+  const dirAntrean = (process.env.RIERBUX_DATA_DIR || ".").trim() || ".";
+  const lepasAntrean = await kunciAntrean({ dir: dirAntrean });
+  process.on("exit", lepasAntrean);
   const mesin = buatMesinPesanan({
     bot,
-    dir: (process.env.RIERBUX_DATA_DIR || ".").trim() || ".",
+    dir: dirAntrean,
     sheet: hasSheet ? catatPesanan : null,
     selesai: (p) => { workerState[p.status === "SUCCESS" ? "processed" : "failed"] += 1; },
   });
@@ -697,8 +700,7 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
       await new Promise((r) => setTimeout(r, jedaMs));
     }
   };
-  ulangi(mesin.langkah, 2_000);
-  ulangi(mesin.catatSheet, 5_000);
+  const putaran = Promise.all([ulangi(mesin.langkah, 2_000), ulangi(mesin.catatSheet, 5_000)]);
 
   console.log("═══════════════════════════════════════════════════════════════════");
   console.log("  ⚡ RIERBUX.COM 24/7 WORKER + WEB CONSOLE");
@@ -718,7 +720,8 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
 
   if (!hasSheet) {
     console.log("ℹ️  Mode Dashboard + Direct Webhook aktif (Google Sheet polling standby sampai .env diisi).\n");
-    return;
+    await putaran;
+    return lepasAntrean();
   }
 
   // Initial catalog sync ke Google Sheet jika tersedia (ambil semua 165+ game + PS + Limiteds, filter aktif 1:1!)
@@ -1013,6 +1016,8 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
 
     if (workerState.running) await new Promise((r) => setTimeout(r, pollHadError ? pollMs + 5000 : pollMs));
   }
+  await putaran;
+  lepasAntrean();
 }
 
 module.exports = {

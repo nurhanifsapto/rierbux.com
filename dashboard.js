@@ -1155,6 +1155,8 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
         if (!checkAuth(req, res)) return;
         if (req.method === "GET") return sendJson(res, 200, { ok: true, pesanan: mesin.lihat(u.searchParams.getAll("ref")) });
         const body = await readJsonBody(req);
+        // Antreannya sebentar lagi dipegang bot lain; yang diterima sekarang bisa hilang.
+        if (!workerState?.running) return sendJson(res, 503, { ok: false, error: "Bot sedang dimatikan, pesanan tidak diterima." });
         const baru = !mesin.punya(body.ref);
         const pesanan = mesin.terima(body);
         if (baru) pushLog("ord", `📥 [PESANAN] ref=${body.ref} | ${body.item_code} → ${body.user_id || "-"}`);

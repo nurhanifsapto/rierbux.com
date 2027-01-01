@@ -7,7 +7,7 @@ const dirSesi = fs.mkdtempSync(path.join(os.tmpdir(), "rbp-"));
 process.env.RIERBUX_DATA_DIR = dirSesi;
 delete process.env.RIERBUX_API_KEY;
 const { RierBuxBot } = require("./rierbux.js");
-const { buatMesinPesanan, klasifikasiPesanan } = require("./pesanan.js");
+const { buatMesinPesanan, klasifikasiPesanan, kunciAntrean } = require("./pesanan.js");
 test.after(() => fs.rmSync(dirSesi, { recursive: true, force: true }));
 
 const ITEM = {
@@ -368,6 +368,33 @@ test("status item menentukan hasil", () => {
   assert.match(alasan, /Penerima belum join/);
 });
 
+// Deploy menyalakan bot baru sebelum mematikan yang lama; keduanya memakai folder antrean yang sama.
+test("bot baru menunggu bot lama melepas antrean", async (t) => {
+  const s = await siapkan(t), opsi = { dir: s.dir, jedaMs: 10, log: () => {} };
+  const lepas = await kunciAntrean(opsi);
+  let masuk = false;
+  const kedua = kunciAntrean(opsi).then((l) => { masuk = true; return l; });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(masuk, false);
+  lepas();
+  (await kedua)();
+  assert.ok(!fs.existsSync(path.join(s.dir, "pesanan-api.lock")));
+});
+
+test("kunci dari bot yang mati mendadak diambil alih, pemegang lama tidak ikut menghapusnya", async (t) => {
+  const s = await siapkan(t), berkas = path.join(s.dir, "pesanan-api.lock");
+  let tersingkir = 0;
+  const lepasLama = await kunciAntrean({ dir: s.dir, jedaMs: 10, detakMs: 30, log: () => {}, tersingkir: () => { tersingkir += 1; } });
+  fs.writeFileSync(berkas, "bot-lain");
+  await new Promise((r) => setTimeout(r, 120));
+  assert.strictEqual(tersingkir, 1, "pemegang yang kuncinya direbut harus berhenti");
+  lepasLama();
+  assert.ok(fs.existsSync(berkas));
+  fs.utimesSync(berkas, new Date(0), new Date(0));
+  (await kunciAntrean({ dir: s.dir, jedaMs: 10, log: () => {} }))();
+  assert.ok(!fs.existsSync(berkas));
+});
+
 test("berkas antrean rusak disisihkan, bukan ditimpa", async (t) => {
   const s = await siapkan(t);
   fs.writeFileSync(path.join(s.dir, "pesanan-api.json"), "{rusak");
@@ -420,7 +447,7 @@ async function jalankanWorker(t, s, { secret = "kunci-uji", pending = [] } = {})
   });
   const url = `http://127.0.0.1:${dash.server.address().port}/api/pesanan`;
   return {
-    panggilan,
+    panggilan, status, jalan,
     kirim: (isi, kunci = secret) => fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-api-key": kunci }, body: JSON.stringify(isi) }),
     lihat: async (...refs) => (await (await fetch(`${url}?${refs.map((r) => "ref=" + encodeURIComponent(r)).join("&")}`, { headers: { "x-api-key": secret } })).json()).pesanan,
   };
@@ -446,6 +473,18 @@ test("baris PENDING di Sheet tetap dibeli lewat API, yang sudah diterima langsun
   await tunggu(() => s.post.length === 2, "pesanan Sheet tidak dibeli");
   assert.deepStrictEqual(s.post.map((p) => p.key).sort(), ["TRXOD-1#1", "TRXOD-2#1"]);
   assert.deepStrictEqual(w.panggilan.filter((p) => p.action === "claim").map((p) => p.ref), ["TRXOD-2#1"]);
+});
+
+test("bot yang sedang dimatikan menolak pesanan baru dan melepas antrean", async (t) => {
+  const s = await siapkan(t), w = await jalankanWorker(t, s);
+  const kunci = path.join(s.dir, "pesanan-api.lock");
+  assert.ok(fs.existsSync(kunci));
+  w.status.running = false;
+  const res = await w.kirim(ORDER);
+  assert.deepStrictEqual([res.status, (await res.json()).ok], [503, false]);
+  await w.jalan;
+  assert.ok(!fs.existsSync(kunci));
+  assert.strictEqual(s.post.length, 0);
 });
 
 test("tanpa secret, pintu pesanan tertutup", async (t) => {
