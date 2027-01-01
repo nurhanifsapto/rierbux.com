@@ -1307,6 +1307,34 @@ class RierBuxBot {
     };
   }
 
+  /**
+   * Bikin dan bayar pesanan lewat API resmi. Satu kali kirim; pemanggil yang mengulang, dengan key dan
+   * isi yang SAMA. Error tanpa `code` = jawabannya tidak jelas, pesanannya bisa saja sudah jadi.
+   */
+  async buatPesananV1(isi, idempotencyKey, { timeoutMs = 30_000 } = {}) {
+    if (!this.apiKey) throw Object.assign(new Error("RIERBUX_API_KEY belum diset."), { code: "missing_api_key" });
+    const res = await fetch(`${this.baseUrl}/api/v1/orders`, {
+      method: "POST",
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        authorization: `Bearer ${this.apiKey}`,
+        "idempotency-key": idempotencyKey,
+        "user-agent": USER_AGENT,
+      },
+      body: JSON.stringify(isi),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const json = await res.json().catch(() => null);
+    if (res.ok && json?.data?.id) return json.data;
+    const err = new Error(json?.error?.message || `RierBux menjawab HTTP ${res.status} tanpa isi yang dikenal`);
+    err.status = res.status;
+    err.code = res.ok ? undefined : json?.error?.code;
+    const tunggu = Number(res.headers.get("retry-after"));
+    if (tunggu > 0) err.retryAfterMs = tunggu * 1000;
+    throw err;
+  }
+
   async getBalance() {
     if (this.apiKey) {
       try {

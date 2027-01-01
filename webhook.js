@@ -624,6 +624,12 @@ async function reportResultToSheet({ ref, status, order, endingBalance, error })
   return sheetRes;
 }
 
+/** Tulis satu catatan transaksi ke Sheet (action "order" membuat barisnya, "result" mengisi hasilnya). */
+async function catatPesanan(action, isi) {
+  await callSheetBridge(action, isi);
+  if (action === "result") await sendOutboundWebhook({ event: isi.status === "PROCESSING" ? "order.processing" : "order.result", ...isi });
+}
+
 /** Jalankan 24/7 Queue Worker + Web Dashboard Console (persis kayak `node idv.js worker`!) */
 async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
   const pollMs = Math.max(2000, parseInt(process.env.POLL_INTERVAL_MS || "5000", 10) || 5000);
@@ -664,7 +670,7 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
     lastSentStoreHoursStr: null,
     lastMetaPushAt: 0,
     // ref -> { order, sejak }: klaim yang jawabannya tidak pernah sampai. Hanya di memori, dan itu
-    // disengaja — isinya cuma order yang PASTI belum dibeli (buyProduct belum pernah jalan), jadi
+    // disengaja — isinya cuma order yang PASTI belum dibeli (belum masuk antrean pesanan.js), jadi
     // aman dikerjakan ulang. Kalau worker restart sebelum sempat dipulihkan, jaring pengamannya ada
     // di GerbangAPI: alarm "Bot RierBux mengambil order lalu hilang" (SapuRierbuxBotLambat).
     klaimRagu: new Map(),
@@ -672,9 +678,27 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
     yatimDilaporkan: new Set(),
   };
 
+  const { buatMesinPesanan } = require("./pesanan.js");
+  const mesin = buatMesinPesanan({
+    bot,
+    dir: (process.env.RIERBUX_DATA_DIR || ".").trim() || ".",
+    sheet: hasSheet ? catatPesanan : null,
+    selesai: (p) => { workerState[p.status === "SUCCESS" ? "processed" : "failed"] += 1; },
+  });
+
   // Start Web Dashboard + Direct Webhook HTTP server
-  const dash = createDashboardServer(bot, { port, host, secret, workerState, parseOrderSpec, reportResultToSheet });
+  const dash = createDashboardServer(bot, { port, host, secret, workerState, mesin, parseOrderSpec, reportResultToSheet });
   await dash.start();
+
+  // Jalan sendiri-sendiri: Google Sheet yang lambat tidak boleh menahan pembelian.
+  const ulangi = async (kerja, jedaMs) => {
+    while (workerState.running) {
+      await kerja().catch((err) => console.error(`⚠️  [PESANAN] ${err.message}`));
+      await new Promise((r) => setTimeout(r, jedaMs));
+    }
+  };
+  ulangi(mesin.langkah, 2_000);
+  ulangi(mesin.catatSheet, 5_000);
 
   console.log("═══════════════════════════════════════════════════════════════════");
   console.log("  ⚡ RIERBUX.COM 24/7 WORKER + WEB CONSOLE");
@@ -849,6 +873,8 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
       for (const order of orders) {
         if (!workerState.running) break;
         if (!order.ref) continue;
+        // Sudah diterima langsung dari GerbangAPI; barisnya di Sheet cuma catatan.
+        if (mesin.punya(order.ref)) continue;
 
         if (!order.__klaimMilikKita) {
           let claimRes;
@@ -869,71 +895,19 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
           }
         }
 
-        workerState.busy = true;
         console.log(`\n⚡ [ORDER] ref=${order.ref} | ${order.product_id}/${order.item_code} | target=${order.user_id}`);
         try {
-          const spec = parseOrderSpec(order);
-          const result = await bot.buyProduct(spec);
-          let endingBal = null;
-          try {
-            const bAfter = await bot.getBalance();
-            endingBal = bAfter.riercoins;
-            if (endingBal !== null) workerState.lastSaldo = String(endingBal);
-          } catch {}
-
-          let initialStatus = "PROCESSING";
-          let initialReason = "";
-          try {
-            const st = await bot.getOrderStatus(result.order.publicId);
-            const classified = classifyDeliveryStatus(st);
-            initialStatus = classified.status;
-            initialReason = classified.reason;
-          } catch {}
-
-          if (initialStatus === "SUCCESS") {
-            workerState.processed += 1;
-            await reportResultToSheet({
-              ref: order.ref,
-              status: "SUCCESS",
-              order: result.order,
-              endingBalance: endingBal,
-            });
-            console.log(`✅ [SUCCESS] ref=${order.ref} | OrderID=#${result.order.publicId} | Sisa Saldo=${endingBal ?? "-"} RC`);
-          } else if (initialStatus === "FAILED") {
-            workerState.failed += 1;
-            await reportResultToSheet({
-              ref: order.ref,
-              status: "FAILED",
-              order: result.order,
-              endingBalance: endingBal,
-              error: initialReason || "Order gagal diproses di RierBux",
-            });
-            console.error(`❌ [FAILED] ref=${order.ref} | OrderID=#${result.order.publicId} → ${initialReason}`);
-          } else {
-            await reportResultToSheet({
-              ref: order.ref,
-              status: "PROCESSING",
-              order: result.order,
-              endingBalance: endingBal,
-            });
-            console.log(`⏳ [PROCESSING] ref=${order.ref} | OrderID=#${result.order.publicId} (paid, menunggu delivered di RierBux) | Sisa Saldo=${endingBal ?? "-"} RC`);
-          }
+          mesin.terima(order, { barisAda: true });
         } catch (err) {
+          // Belum tersimpan berarti belum dikirim ke RierBux, jadi aman dilaporkan gagal.
           workerState.failed += 1;
-          const cleanErr = String(err.message || err).replace(/\s+/g, " ").slice(0, 300);
-          console.error(`❌ [FAILED] ref=${order.ref} → ${cleanErr}`);
+          console.error(`❌ [FAILED] ref=${order.ref} → tidak bisa disimpan: ${err.message}`);
           await reportResultToSheet({
             ref: order.ref,
             status: "FAILED",
-            order: {
-              product: order.product || order.product_id,
-              itemName: order.item || order.item_code,
-              roblox: { username: order.user_id || "" },
-            },
-            error: cleanErr,
+            order: { product: order.product || order.product_id, itemName: order.item || order.item_code, roblox: { username: order.user_id || "" } },
+            error: `Pesanan tidak bisa disimpan di bot, belum ada yang dibeli: ${err.message}`,
           });
-        } finally {
-          workerState.busy = false;
         }
       }
 
@@ -947,7 +921,7 @@ async function runWorker(bot, { createDashboardServer, syncCatalog, fmtWIB }) {
 
           for (const row of procRows) {
             if (!workerState.running) break;
-            if (!row.ref) continue;
+            if (!row.ref || mesin.punya(row.ref)) continue;
             if (!row.t_id) {
               // Baris PROCESSING tanpa Order ID RB-... = yatim: sempat diklaim, hasilnya tidak pernah
               // ditulis. SENGAJA tidak dibeli ulang otomatis — pembeliannya bisa saja sudah terjadi

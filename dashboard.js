@@ -15,7 +15,7 @@ const path = require("path");
 const http = require("http");
 const { buildDashboardHtml } = require("./dashboard-ui.js");
 
-function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = "", workerState = null, parseOrderSpec = null, reportResultToSheet = null } = {}) {
+function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = "", workerState = null, mesin = null, parseOrderSpec = null, reportResultToSheet = null } = {}) {
   const logs = [];
   const pushLog = (level, msg) => {
     const entry = {
@@ -1147,6 +1147,18 @@ function createDashboardServer(bot, { port = 3030, host = "127.0.0.1", secret = 
           return sendJson(res, 200, { ok: true, data: out });
         }
         throw new Error(`Chat action tidak dikenal: ${action}`);
+      }
+
+      // ── Pesanan dari GerbangAPI: diterima dan disimpan dulu, dibeli di belakang (pesanan.js) ───
+      if (pathname === "/api/pesanan" && (req.method === "POST" || req.method === "GET")) {
+        if (!secret || !mesin) return sendJson(res, 503, { ok: false, error: "Pesanan langsung belum aktif: DASHBOARD_SECRET belum diisi atau worker tidak berjalan." });
+        if (!checkAuth(req, res)) return;
+        if (req.method === "GET") return sendJson(res, 200, { ok: true, pesanan: mesin.lihat(u.searchParams.getAll("ref")) });
+        const body = await readJsonBody(req);
+        const baru = !mesin.punya(body.ref);
+        const pesanan = mesin.terima(body);
+        if (baru) pushLog("ord", `📥 [PESANAN] ref=${body.ref} | ${body.item_code} → ${body.user_id || "-"}`);
+        return sendJson(res, 202, { ok: true, pesanan });
       }
 
       // ── Direct HTTP Webhook & Remote Admin (Kompatibel IDV / Dokploy) ───

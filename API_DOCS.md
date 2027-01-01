@@ -12,7 +12,7 @@ Semua endpoint web internal & Next.js Server Actions membutuhkan cookie session 
 | `GET` | `/api/auth/get-session` | - | Cek sesi aktif → `{ session, user }` atau `null` |
 | `POST` | `/api/auth/sign-out` | `{}` | Logout sesi resmi |
 
-## 2. Official RierBux REST API v1 (`/api/v1/*`, Read-Only Beta)
+## 2. Official RierBux REST API v1 (`/api/v1/*`, Beta)
 
 - Docs: `https://rierbux.com/docs/api` | OpenAPI Spec: `GET /api/v1/openapi.json`
 - Auth header: `Authorization: Bearer rb_xxxxxxxx` (maks 5 key per akun di `/settings/api`, bisa dibuat dari CLI: `node rierbux.js apikey create`)
@@ -25,6 +25,7 @@ Semua endpoint web internal & Next.js Server Actions membutuhkan cookie session 
 | `GET` | `/api/v1/riercoins/transactions` | `page`, `limit`, `type`, `createdFrom`, `createdTo` |
 | `GET` | `/api/v1/orders` | `page`, `limit`, `paymentStatus`, `itemStatus`, `deliveryMethod`, `search`, `sort` |
 | `GET` | `/api/v1/orders/{publicId}` | Detail order `RB-...` lengkap dengan status pengiriman per item |
+| `POST` | `/api/v1/orders` | Bikin + bayar pesanan. Header `Idempotency-Key` wajib; key butuh izin **Bisa bikin pesanan**. Dipakai worker (`pesanan.js`) dengan ref GerbangAPI sebagai key |
 
 ## 3. Internal Web REST API (`/api/*`)
 
@@ -86,3 +87,16 @@ async function main() {
 
 main();
 ```
+
+## Pintu pesanan untuk GerbangAPI (`/api/pesanan`, `pesanan.js`)
+
+Semua panggilan wajib header `x-api-key` = `DASHBOARD_SECRET` (atau `GSHEET_SECRET`). Tanpa secret, pintu ini menjawab 503.
+
+| Method | Path | Keterangan |
+| --- | --- | --- |
+| `POST` | `/api/pesanan` | Body sama dengan baris Sheet: `ref`, `order_ref`, `product_id`, `item_code`, `product`, `item`, `user_id`, `zone_id`. Jawaban 202 = tersimpan di disk, pembelian jalan di belakang. Ref yang sama tidak pernah dibeli dua kali |
+| `GET` | `/api/pesanan?ref=A&ref=B` | Status tiap ref: `PROCESSING`, `SUCCESS`, atau `FAILED`, plus `t_id`, `sn`, `amount`, `error`, `catatan` |
+
+- Antrean disimpan di `RIERBUX_DATA_DIR/pesanan-api.json`. Password Roblox dihapus dari sana begitu pesanannya jadi atau gagal.
+- Google Sheet hanya menerima catatan transaksi. Baris `PENDING` yang ditulis GerbangAPI saat bot tidak terjangkau tetap diambil dan dibeli lewat jalur yang sama.
+- Pesanan yang tidak berhasil dikirim dalam 30 menit tidak dibeli lagi.
